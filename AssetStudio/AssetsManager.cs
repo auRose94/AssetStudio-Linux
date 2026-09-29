@@ -16,10 +16,81 @@ namespace AssetStudio
         internal Dictionary<string, int> assetsFileIndexCache = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         internal Dictionary<string, BinaryReader> resourceFileReaders = new Dictionary<string, BinaryReader>(StringComparer.OrdinalIgnoreCase);
 
+        /// <summary>
+        /// Extra directories to search for Unity *.resS payload files. Unity stores those next
+        /// to the game's data files, NOT next to the addressable bundles, so ResourceReader's
+        /// search of the bundle's own directory cannot find them. Register the game's *_Data
+        /// directory here to fix missing texture data (especially for mod bundles, whose
+        /// assets reference the base game's resources).
+        /// </summary>
+        public List<string> resourceSearchRoots = new List<string>();
+
+        public void AddResourceSearchRoot(string dir)
+        {
+            if (string.IsNullOrEmpty(dir)) return;
+            try
+            {
+                if (!Directory.Exists(dir)) return;
+                if (!resourceSearchRoots.Any(x => string.Equals(x, dir, StringComparison.OrdinalIgnoreCase)))
+                    resourceSearchRoots.Add(dir);
+            }
+            catch (Exception)
+            {
+                // an unusable root must not abort loading
+            }
+        }
+
         private List<string> importFiles = new List<string>();
         private HashSet<string> importFilesHash = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private HashSet<string> noexistFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private HashSet<string> assetsFileListHash = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Adopt SerializedFiles that were loaded by OTHER AssetsManager instances into this one.
+        ///
+        /// PPtr.TryGetAssetsFile resolves cross-file references through
+        /// <c>assetsFile.assetsManager.assetsFileList</c> - not through whichever list the
+        /// caller happens to be iterating. So when sibling bundles are loaded into their own
+        /// managers (as the CLI does for caching) and then merely appended to a local list,
+        /// every cross-file PPtr silently fails: MeshCollider mesh resolution went from
+        /// 2581/2715 to 6/2715, and scene-&gt;mesh references break the same way.
+        ///
+        /// Call this after merging, passing every SerializedFile that should be visible.
+        /// </summary>
+        public void AdoptFiles(IEnumerable<SerializedFile> files)
+        {
+            if (files == null) return;
+            foreach (var f in files)
+            {
+                if (f == null) continue;
+                if (!ReferenceEquals(f.assetsManager, this))
+                {
+                    // Carry over the payload (.resS) readers registered by the file's previous
+                    // owner. Textures and meshes resolve their data through
+                    // assetsManager.resourceFileReaders, so re-parenting a SerializedFile
+                    // without its readers makes every one of its textures report "Can't find
+                    // the resource file CAB-...resS" - even though the payload is sitting
+                    // inside the bundle we just loaded. This happens on every multi-bundle
+                    // export, because each bundle is parsed into its own AssetsManager and
+                    // only the SerializedFiles are merged.
+                    //
+                    // First registration wins: Unity reuses one CAB name across bundles, so a
+                    // reader that is already registered must not be replaced by a later
+                    // bundle's copy of the same name.
+                    var prev = f.assetsManager;
+                    if (prev != null)
+                    {
+                        foreach (var kv in prev.resourceFileReaders)
+                            if (!resourceFileReaders.ContainsKey(kv.Key))
+                                resourceFileReaders.Add(kv.Key, kv.Value);
+                    }
+                    f.assetsManager = this;
+                }
+                if (!assetsFileList.Any(x => ReferenceEquals(x, f)))
+                    assetsFileList.Add(f);
+            }
+            assetsFileIndexCache.Clear();
+        }
 
         public void LoadFiles(params string[] files)
         {
@@ -429,6 +500,9 @@ namespace AssetStudio
                             case ClassIDType.Mesh:
                                 obj = new Mesh(objectReader);
                                 break;
+                            case ClassIDType.MeshCollider:
+                                obj = new MeshCollider(objectReader);
+                                break;
                             case ClassIDType.MeshFilter:
                                 obj = new MeshFilter(objectReader);
                                 break;
@@ -473,6 +547,9 @@ namespace AssetStudio
                                 break;
                             case ClassIDType.VideoClip:
                                 obj = new VideoClip(objectReader);
+                                break;
+                            case ClassIDType.PrefabInstance:
+                                obj = new PrefabInstance(objectReader);
                                 break;
                             case ClassIDType.ResourceManager:
                                 obj = new ResourceManager(objectReader);

@@ -1,4 +1,6 @@
-﻿using System.IO;
+﻿using System;
+using System.Collections.Generic;
+using System.IO;
 
 namespace AssetStudio
 {
@@ -47,6 +49,28 @@ namespace AssetStudio
                     if (findFiles.Length > 0)
                     {
                         resourceFilePath = findFiles[0];
+                    }
+                }
+                // Unity keeps *.resS payload files next to the game's data files, not next to
+                // the addressable bundles, so the recursive search above cannot find them
+                // ("Can't find the resource file CAB-....sharedAssets.resS"). Search any
+                // extra roots the caller registered (e.g. the game's *_Data directory).
+                if (!File.Exists(resourceFilePath))
+                {
+                    foreach (var extra in assetsFile.assetsManager.resourceSearchRoots ?? new List<string>())
+                    {
+                        try
+                        {
+                            if (!Directory.Exists(extra)) continue;
+                            var direct = Path.Combine(extra, resourceFileName);
+                            if (File.Exists(direct)) { resourceFilePath = direct; break; }
+                            var sub = Directory.GetFiles(extra, resourceFileName, SearchOption.AllDirectories);
+                            if (sub.Length > 0) { resourceFilePath = sub[0]; break; }
+                        }
+                        catch (Exception)
+                        {
+                            // an unreadable root must not abort texture extraction
+                        }
                     }
                 }
                 if (File.Exists(resourceFilePath))

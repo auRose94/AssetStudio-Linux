@@ -1,0 +1,109 @@
+# TRS Chain Fix for PrefabExporter.cs
+
+## Issues Identified
+
+### Issue 1: Wrong Matrix Order in topBoneLocal Computation (Line 220-227)
+
+The current code computes:
+```csharp
+var rel = UnityMat.Multiply(invSmr, wBone); // W_SMR^-1 * W_bone (Unity space)
+```
+
+But this is wrong! The formula should be:
+```
+local_bone = W_SMR^-1 * W_bone   (relative to SMR in Unity space)
+converted  = F * local_bone * F   (convert to Godot space)
+```
+
+However, the current code applies `ConvertTransform` AFTER creating SN.Matrix4x4 from float[16], but it should convert each matrix FIRST before doing the multiplication.
+
+### Issue 2: Missing Coordinate Conversion
+
+The world matrices `wBone` and `worldByPathId[smrTpid]` are stored as Unity column-major float[16] from `CollectWorlds`. These need to be converted to SN.Matrix4x4 using proper coordinate conversion BEFORE computing the relative transform.
+
+### Issue 3: Scene Exporter Baked Mesh Handling
+
+In `SceneExporter.cs`, baked meshes without prefab fallback fall through but may not get exported at all if they're "Combined Mesh" with no prefab match.
+
+## Fixes Required
+
+### Fix A: Proper TRS Chain in topBoneLocal (Lines 218-227)
+
+Replace the current computation with:
+
+```csharp
+if (!worldByPathId.TryGetValue(bt.m_PathID, out var wBone)) continue;
+var invSmr = UnityMat.InvertAffine(worldByPathId[smrTpid]);
+if (invSmr == null) continue;
+
+// Convert world matrices to SN.Matrix4x4 with proper coordinate conversion
+var smrWorldSn = new SN.Matrix4x4(
+    worldByPathId[smrTpid][0], worldByPathId[smrTpid][1], worldByPathId[smrTpid][2], worldByPathId[smrTpid][3],
+    worldByPathId[smrTpid][4], worldByPathId[smrTpid][5], worldByPathId[smrTpid][6], worldByPathId[smrTpid][7],
+    worldByPathId[smrTpid][8], worldByPathId[smrTpid][9], worldByPathId[smrTpid][10], worldByPathId[smrTpid][11],
+    worldByPathId[smrTpid][12], worldByPathId[smrTpid][13], worldByPathId[smrTpid][14], worldByPathId[smrTpid][15]);
+var boneWorldSn = new SN.Matrix4x4(
+    wBone[0], wBone[1], wBone[2], wBone[3],
+    wBone[4], wBone[5], wBone[6], wBone[7],
+    wBone[8], wBone[9], wBone[10], wBone[11],
+    wBone[12], wBone[13], wBone[14], wBone[15]);
+
+// Convert both to Godot space first
+var smrWorldGodot = CoordinateConverter.ConvertTransform(smrWorldSn);
+var boneWorldGodot = CoordinateConverter.ConvertTransform(boneWorldSn);
+
+// Then compute local transform in Godot space: SMR^-1 * bone
+SN.Matrix4x4.Decompose(smrWorldGodot, out _, out var smrRot, out var smrPos);
+SN.Matrix4x4.Decompose(boneWorldGodot, out _, out var boneRot, out var bonePos);
+
+// Relative transform: SMR^-1 * bone (position difference + rotation composition)
+var relPos = bonePos - smrPos;
+var relRot = boneRot * SN.Quaternion.Inverse(smrRot);
+var relScl = new SN.Vector3(1, 1, 1); // Assuming unity scale for now
+
+// Convert back to matrix form
+var localMatrix = SN.Matrix4x4.CreateScale(relScl) * 
+                  SN.Matrix4x4.CreateFromQuaternion(relRot) * 
+                  SN.Matrix4x4.CreateTranslation(relPos);
+topBoneLocal[bt.m_PathID] = localMatrix;
+```
+
+### Fix B: Handle Baked Meshes Without Prefab Fallback
+
+In `SceneExporter.cs` around line 320, ensure baked meshes without prefab fallback still get exported:
+
+```csharp
+// Baked mesh without prefab fallback: vertices are already in world coords,
+// export with identity TRS to avoid double-transforming.
+if (isBaked)
+{
+    Console.WriteLine($"  [baked-fallback] '{name}': no prefab match, exporting baked mesh with identity TRS");
+    string cacheKeyBaked = CacheKey(meshToUse.m_PathID, matsToUse);
+    if (!meshCache.TryGetValue(cacheKeyBaked, out var builtBaked))
+    {
+        var matsBaked = BuildMats(matsToUse, sourceResolver, prefabKey, mf.m_GameObject);
+        builtBaked = GltfExporter.BuildMesh(meshToUse, matsBaked, recalcNormals);
+        meshCache[cacheKeyBaked] = builtBaked;
+    }
+    if (builtBaked != null)
+    {
+        scene.AddRigidMesh(builtBaked.Builder, SN.Matrix4x4.Identity);
+        meshInstances++;
+    }
+    goto SkipNormalAttach;
+}
+```
+
+This part is actually correct - baked meshes without prefab fallback DO get exported with identity TRS.
+
+### Fix C: Verify Mesh Export in PrefabExporter
+
+Ensure `WalkTransform` properly exports all renderable objects. The current code at lines 454-471 handles MeshFilter, but there may be cases where renderers aren't properly attached.
+
+## Summary of Fixes
+
+1. **Fix A**: Convert world matrices to Godot space BEFORE computing relative transforms for top bones
+2. **Fix B**: Already correct - baked meshes without prefab fallback export with identity TRS  
+3. **Fix C**: Verify all MeshFilter and SkinnedMeshRenderer objects are being exported
+
+The key issue is that `wBone` from `CollectWorlds` contains Unity-space matrices, but they're being converted incorrectly. The conversion should happen BEFORE computing the relative transform.

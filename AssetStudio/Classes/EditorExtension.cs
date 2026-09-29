@@ -7,6 +7,11 @@ namespace AssetStudio
 {
     public abstract class EditorExtension : Object
     {
+        /// <summary>For synthetic objects (see BuiltinPrimitives).</summary>
+        protected EditorExtension()
+        {
+        }
+
         protected EditorExtension(ObjectReader reader) : base(reader)
         {
             if (platform == BuildTarget.NoTarget)

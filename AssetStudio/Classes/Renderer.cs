@@ -22,6 +22,10 @@ namespace AssetStudio
         public PPtr<Material>[] m_Materials;
         public StaticBatchInfo m_StaticBatchInfo;
         public uint[] m_SubsetIndices;
+        // Unity >= 5.5 static batching: transform that owns the space the (combined) mesh
+        // vertices live in. Was read-and-discarded upstream, which made correct placement of
+        // "Combined Mesh (root: X)" geometry impossible. Null PPtr for non-batched renderers.
+        public PPtr<Transform> m_StaticBatchRoot;
 
         protected Renderer(ObjectReader reader) : base(reader)
         {
@@ -115,7 +119,7 @@ namespace AssetStudio
                     m_SubsetIndices = reader.ReadUInt32Array();
                 }
 
-                var m_StaticBatchRoot = new PPtr<Transform>(reader);
+                m_StaticBatchRoot = new PPtr<Transform>(reader);
             }
 
             if (version[0] > 5 || (version[0] == 5 && version[1] >= 4)) //5.4 and up

@@ -124,6 +124,15 @@ namespace AssetStudioGUI
             return false;
         }
 
+        public static bool ExportGltfMesh(AssetItem item, string exportPath)
+        {
+            if (!TryExportFile(exportPath, item, ".glb", out var exportFullPath))
+                return false;
+            var mesh = (Mesh)item.Asset;
+            mesh.ExportToGltf(exportFullPath, true);
+            return true;
+        }
+
         public static bool ExportMesh(AssetItem item, string exportPath)
         {
             var m_Mesh = (Mesh)item.Asset;
@@ -343,10 +352,16 @@ namespace AssetStudioGUI
             return false;
         }
 
-        public static bool ExportConvertFile(AssetItem item, string exportPath)
+        public static bool ExportConvertFile(AssetItem item, string exportPath, ExportType exportType = ExportType.Convert)
         {
             switch (item.Type)
             {
+                case ClassIDType.Mesh:
+                    if (exportType == ExportType.Gltf)
+                    {
+                        return ExportGltfMesh(item, exportPath);
+                    }
+                    return ExportMesh(item, exportPath);
                 case ClassIDType.Texture2D:
                     return ExportTexture2D(item, exportPath);
                 case ClassIDType.AudioClip:

@@ -417,6 +417,12 @@ namespace AssetStudio
         public uint vertexCount;
         public AABB localAABB;
 
+        public SubMesh()
+        {
+            // Used by BuiltinPrimitives to synthesise a primitive; the reader ctor fills the
+            // same fields from the file.
+        }
+
         public SubMesh(ObjectReader reader)
         {
             var version = reader.version;
@@ -446,9 +452,9 @@ namespace AssetStudio
 
     public sealed class Mesh : NamedObject
     {
-        private bool m_Use16BitIndices = true;
+        internal bool m_Use16BitIndices = true;
         public SubMesh[] m_SubMeshes;
-        private uint[] m_IndexBuffer;
+        internal uint[] m_IndexBuffer;
         public BlendShapeData m_Shapes;
         public Matrix4x4[] m_BindPose;
         public uint[] m_BoneNameHashes;
@@ -471,6 +477,16 @@ namespace AssetStudio
         private StreamingInfo m_StreamData;
 
         public List<uint> m_Indices = new List<uint>();
+
+        /// <summary>
+        /// Parameterless ctor for synthetic meshes (see BuiltinPrimitives). The reader ctor is
+        /// the normal path for meshes that come from a file.
+        /// </summary>
+        public Mesh()
+        {
+            m_Indices = new List<uint>();
+            m_SubMeshes = Array.Empty<SubMesh>();
+        }
 
         public Mesh(ObjectReader reader) : base(reader)
         {
@@ -1191,6 +1207,11 @@ namespace AssetStudio
                 default:
                     throw new ArgumentOutOfRangeException();
             }
+        }
+
+        public void ExportToGltf(string exportPath, bool binary = true, bool recalcNormals = true)
+        {
+            GltfExporter.ExportToGltf(this, exportPath, binary, recalcNormals: recalcNormals);
         }
     }
 

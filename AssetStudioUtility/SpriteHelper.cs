@@ -1,6 +1,7 @@
 ﻿using SixLabors.ImageSharp;
 using SixLabors.ImageSharp.Drawing;
 using SixLabors.ImageSharp.Drawing.Processing;
+using SixLabors.ImageSharp.Formats.Png;
 using SixLabors.ImageSharp.PixelFormats;
 using SixLabors.ImageSharp.Processing;
 using System;
@@ -171,6 +172,29 @@ namespace AssetStudio
                 }
                 return triangles.ToArray();
             }
+        }
+
+        // ---- PNG byte helpers (used by TestCLI's UI exporter) ----
+
+        /// Decode a Sprite (atlas-aware, crop/rotation/mesh-mask aware) to PNG bytes.
+        public static byte[] GetPngBytes(this Sprite m_Sprite)
+        {
+            using var img = GetImage(m_Sprite);
+            if (img == null) return null;
+            using var ms = new MemoryStream();
+            img.SaveAsPng(ms, new PngEncoder { CompressionLevel = PngCompressionLevel.BestSpeed });
+            return ms.ToArray();
+        }
+
+        /// Decode a raw Texture2D to PNG bytes.
+        public static byte[] GetTexturePngBytes(Texture2D tex)
+        {
+            if (tex == null) return null;
+            using var img = tex.ConvertToImage(false);
+            if (img == null) return null;
+            using var ms = new MemoryStream();
+            img.SaveAsPng(ms, new PngEncoder { CompressionLevel = PngCompressionLevel.BestSpeed });
+            return ms.ToArray();
         }
     }
 }

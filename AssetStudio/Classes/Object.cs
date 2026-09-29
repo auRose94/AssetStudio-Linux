@@ -14,6 +14,15 @@ namespace AssetStudio
         public SerializedType serializedType;
         public uint byteSize;
 
+        /// <summary>
+        /// For synthetic objects that are not read from a file (see BuiltinPrimitives).
+        /// Leaves assetsFile/reader null; callers must not expect file-backed behaviour.
+        /// </summary>
+        public Object()
+        {
+            version = new[] { 0, 0, 0, 0 };
+        }
+
         public Object(ObjectReader reader)
         {
             this.reader = reader;

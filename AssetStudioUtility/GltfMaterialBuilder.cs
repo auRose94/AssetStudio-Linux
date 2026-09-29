@@ -28,7 +28,23 @@ namespace AssetStudio
     {
         // Cache decoded textures across materials in one export session — many materials
         // share the same 2K/4K textures, and PNG encoding is the dominant cost.
-        private static readonly ConcurrentDictionary<long, MemoryImage> _imageCache = new();
+        //
+        // Keyed by (owning file, pathID), NOT by pathID alone. A Unity path ID is unique only
+        // WITHIN one asset file, and the exporters merge many bundles into a single
+        // AssetsManager, so two Texture2D objects in different files routinely share a path ID
+        // while being entirely different images. Keying on the path ID alone returned whichever
+        // texture decoded first for any colliding ID.
+        //
+        // Reported as BCBlackDaddy.glb carrying the "Mommy" name tag: those two models'
+        // textures collide on the path ID and not on the file, so the right model was built
+        // from the wrong image. Same class of bug as section 21, which fixed it for meshes.
+        //
+        // The file discriminator is SerializedFile.fileName because that is what
+        // PPtr.TryGetAssetsFile resolves m_FileID through, so this key is exactly the identity
+        // a PPtr has. Compared with OrdinalIgnoreCase to match PPtr's own comparison, so the
+        // key cannot disagree with what TryGet resolved.
+        private static readonly ConcurrentDictionary<(string file, long pathId), MemoryImage> _imageCache =
+            new(Environment.ProcessorCount, 4096);
         private static readonly object _initLock = new();
         private static bool _nativeReady;
 
@@ -57,6 +73,22 @@ namespace AssetStudio
         }
 
         public static void ClearCache() => _imageCache.Clear();
+
+        /// <summary>
+        /// Mirror the normal map vertically (negative-Y KHR_texture_transform) as an A/B test.
+        ///
+        /// WHY THIS IS A TEST, NOT A FIX: mirroring a texture reorders samples, it does not
+        /// negate stored values. So this does NOT convert a DirectX-convention normal map to
+        /// OpenGL - that needs the green channel inverted. What it DOES do is cancel the
+        /// 1-v UV flip the exporter already applies to the normal map's UVs, leaving only the
+        /// base colour mirrored. If the seam disappears, the cause is a V-handling mismatch
+        /// between the mesh UVs and the normal map; if it does not, the green channel still
+        /// needs inverting and this flag is a dead end.
+        ///
+        /// The transform composes as v_sample = (1 - uvOffset.y) - uvScale.y * v, so it mirrors
+        /// whatever Unity's own tiling/offset produced rather than replacing it.
+        /// </summary>
+        public static bool FlipNormalMapV;
 
         /// <summary>
         /// Resolve a Unity m_Materials[] array (from MeshRenderer/SkinnedMeshRenderer)
@@ -152,6 +184,14 @@ namespace AssetStudio
                     case "_NormalMap":
                         builder.WithNormal(image.Value);
                         ApplyTransform(KnownChannel.Normal);
+                        if (FlipNormalMapV)
+                        {
+                            // Mirror V: v_sample = (1 - offset.y) - scale.y * v. Applied even when
+                            // Unity gave no tiling/offset, so the flag alone still flips the map.
+                            builder.UseChannel(KnownChannel.Normal).UseTexture().WithTransform(
+                                new SN.Vector2(uvO.X, 1f - uvO.Y),
+                                new SN.Vector2(uvS.X, -uvS.Y));
+                        }
                         break;
                     case "_MetallicGlossMap":
                     case "_MaskMap":           // HDRP: R=metal G=AO A=smooth
@@ -191,7 +231,8 @@ namespace AssetStudio
                 return null; // cross-file pointer to unloaded asset
             }
 
-            if (_imageCache.TryGetValue(tex.m_PathID, out var cached))
+            var cacheKey = (tex.assetsFile?.fileName ?? "", tex.m_PathID);
+            if (_imageCache.TryGetValue(cacheKey, out var cached))
                 return cached;
 
             // Trigger TextureDecoder static init early to surface load errors once (not per-texture)
@@ -208,7 +249,7 @@ namespace AssetStudio
                 using var ms = new MemoryStream();
                 image.SaveAsPng(ms, new PngEncoder { CompressionLevel = PngCompressionLevel.BestSpeed });
                 var memImage = new MemoryImage(ms.ToArray());
-                _imageCache[tex.m_PathID] = memImage;
+                _imageCache[cacheKey] = memImage;
                 return memImage;
             }
             catch (Exception ex)

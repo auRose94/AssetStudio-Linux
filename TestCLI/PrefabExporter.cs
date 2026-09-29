@@ -38,6 +38,99 @@ class PrefabExporter
     private static Dictionary<long, MeshFilter> s_meshFilterByGoPathId;
     private static Dictionary<long, SkinnedMeshRenderer> s_smrByGoPathId;
 
+    // Root transform stripped from a prefab's scene root, keyed by that root's transform pathID.
+    // Direct children compose it into their own local TRS so no placement is lost.
+    private static Dictionary<long, (SN.Vector3 T, SN.Quaternion R, SN.Vector3 S)> s_rootPush;
+
+    /// <summary>Prefabs whose root GameObject carried the geometry, so the stripped root
+    /// transform had no child to fold into and was re-parented onto a synthetic node
+    /// instead. These were the ones that exported lying on their side.</summary>
+    public static int RootGeometryRefolded => s_rootGeometryRefolded;
+    private static int s_rootGeometryRefolded;
+
+    // Animation path-hash -> bone path, built once per run from every Avatar's
+    // transform-offset table. Null until first use.
+    private static Dictionary<uint, string> s_animHashCache;
+    private static bool _animHashLogged;
+
+    /// <summary>Depth-first search of the exported subtree for an Animator with a controller.</summary>
+    private static Animator FindAnimatorInSubtree(long rootPathId)
+    {
+        // Breadth-first so a root-level Animator wins over a nested one.
+        var queue = new Queue<long>();
+        queue.Enqueue(rootPathId);
+        int guard = 0;
+        while (queue.Count > 0 && guard++ < 100000)
+        {
+            var tpid = queue.Dequeue();
+            if (!s_transformByPathId.TryGetValue(tpid, out var t)) continue;
+
+            if (s_goByTransformPathId.TryGetValue(tpid, out var go) && go?.m_Animator != null
+                && go.m_Animator.m_Controller.m_PathID != 0)
+                return go.m_Animator;
+
+            if (t.m_Children != null)
+                foreach (var c in t.m_Children)
+                    if (c.TryGet<Transform>(out var ct)) queue.Enqueue(ct.m_PathID);
+        }
+        return null;
+    }
+
+    // Opt-in: embed every image in each GLB instead of sharing them via textures/. Produces
+    // fully self-contained single-file models at a large size cost.
+    private static bool s_embedImages;
+
+    /// <summary>Set from --embed-textures.</summary>
+    public static void SetEmbedImages(bool value)
+    {
+        s_embedImages = value;
+        // Tell the shared deduper too, so the scene and per-mesh map writers honour the same
+        // choice instead of quietly externalizing anyway.
+        GltfImageDeduper.Embed = value;
+    }
+
+    /// <summary>Names written this run, so a same-name prefab cannot silently overwrite another.</summary>
+    private static Dictionary<string, int> s_pathClaims = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Reserve a unique .glb path for this prefab. The first claimant of a name keeps the
+    /// bare name; subsequent prefabs with the same name get "_2", "_3", ... so no export is
+    /// lost. Returns the reserved path.
+    /// </summary>
+    private static string ClaimOutputPath(string outDir, string modelName)
+    {
+        var baseName = Sanitize(modelName);
+        if (!s_pathClaims.TryGetValue(baseName, out var n))
+        {
+            s_pathClaims[baseName] = 1;
+            return Path.Combine(outDir, $"{baseName}.glb");
+        }
+
+        string candidate;
+        do
+        {
+            n++;
+            candidate = $"{baseName}_{n}";
+        } while (s_pathClaims.ContainsKey(candidate));
+
+        s_pathClaims[baseName] = n;
+        s_pathClaims[candidate] = 1;
+        Console.WriteLine($"  [name-clash] '{modelName}' already exported; writing '{candidate}.glb' instead");
+        return Path.Combine(outDir, $"{candidate}.glb");
+    }
+
+    private static Dictionary<uint, string> BuildAnimHashMap(AssetsManager am)
+    {
+        var map = new Dictionary<uint, string>();
+        foreach (var f in am.assetsFileList)
+            foreach (var o in f.Objects)
+                if (o is Avatar av && av.m_TOS != null)
+                    foreach (var kv in av.m_TOS)
+                        if (kv.Key != 0 && !string.IsNullOrEmpty(kv.Value) && !map.ContainsKey(kv.Key))
+                            map[kv.Key] = kv.Value;
+        return map;
+    }
+
     public static List<PrefabResult> ExportAll(AssetsManager am, string outDir, bool recalcNormals = true,
         SourceMaterialResolver sourceResolver = null, Func<long, bool> rootFilter = null,
         bool withAnimations = true, bool stripTextures = true, string animSourceDir = null)
@@ -49,11 +142,8 @@ class PrefabExporter
         if (withAnimations && animIndex.Count > 0)
             Console.WriteLine($"[anim] indexed {animIndex.Count} source .anim clips from {animSourceDir}");
 
-        s_goByTransformPathId = new Dictionary<long, GameObject>();
-        s_transformByPathId = new Dictionary<long, Transform>();
-        s_rendererByGoPathId = new Dictionary<long, List<Component>>();
-        s_meshFilterByGoPathId = new Dictionary<long, MeshFilter>();
-        s_smrByGoPathId = new Dictionary<long, SkinnedMeshRenderer>();
+        // Initialize static collections for cross-references between assets
+        InitializeStaticCollections(am);
 
         foreach (var f in am.assetsFileList)
         foreach (var o in f.Objects)
@@ -85,16 +175,22 @@ class PrefabExporter
             }
         }
 
-        // Find root GameObjects (those without parents)
+        // Find root GameObjects (those without parents in s_goByTransformPathId)
         var roots = new List<GameObject>();
         foreach (var kv in s_goByTransformPathId)
         {
-            if (!kv.Value.m_Transform.m_Father.TryGet<Transform>(out var parentT) || !s_goByTransformPathId.ContainsKey(parentT.m_PathID))
+            if (!kv.Value.m_Transform.m_Father.TryGet<Transform>(out var parentT))
+                roots.Add(kv.Value);
+            else if (!s_goByTransformPathId.ContainsKey(parentT.m_PathID))
                 roots.Add(kv.Value);
         }
 
         if (rootFilter != null)
             roots = roots.Where(g => rootFilter(g.m_PathID)).ToList();
+
+        // Deterministic export order: same-name prefabs are disambiguated by suffix, and the
+        // first claimant keeps the canonical "<name>.glb", so the order must be stable.
+        roots = roots.OrderBy(g => g.m_PathID).ToList();
 
         var results = new List<PrefabResult>();
         foreach (var rootGo in roots)
@@ -123,62 +219,100 @@ class PrefabExporter
     /// Export animations from AnimatorController to the glTF scene.
     /// </summary>
     private static void ExportAnimations(SceneBuilder scene, Transform root, AssetsManager am,
-        Dictionary<long, GameObject> goByTransformPathId, Dictionary<string, NodeBuilder> nodeByPath)
+        Dictionary<long, GameObject> goByTransformPathId, Dictionary<string, NodeBuilder> nodeByPath,
+        List<(string name, Dictionary<string, AnimationExtractor.Track> tracks)> outClips)
     {
-        // Find Animator for this GameObject
+        // Find an Animator for this prefab. It is often NOT on the root: of 20 Animators in
+        // the prefabs bundle only 7 sit on root transforms; the rest (Fish, Rock, koboldhand,
+        // ObjectivePanel, ...) are on interior nodes. Walking only the root therefore skipped
+        // most animated prefabs entirely. Search the whole exported subtree and take the
+        // first Animator that actually owns a controller.
         var rootGo = s_goByTransformPathId[root.m_PathID];
         if (rootGo == null) return;
-        
-        var animator = rootGo.m_Animator;
-        if (animator == null || !animator.m_Controller.TryGet<AnimatorController>(out var controller)) return;
 
-        // Build bone path index using the Transform m_Father chain
-        var bonePaths = new Dictionary<uint, string>();
-        foreach (var kv in s_transformByPathId)
+        var animator = FindAnimatorInSubtree(root.m_PathID);
+        if (animator == null) return;   // no Animator anywhere in this prefab: nothing to animate
+
+        // Resolve the controller. AnimatorController lives in the prefabs bundle while the
+        // Animator lives in the scene/prefab asset, so this is usually a cross-file PPtr - the
+        // same class of reference that was silently failing before AdoptFiles. Fall back to
+        // scanning every loaded AnimatorController when the direct pointer misses.
+        if (!animator.m_Controller.TryGet<AnimatorController>(out var controller))
+            return;   // no controller on THIS object: nothing to animate (do not borrow another)
+        if (controller.m_AnimationClips == null || controller.m_AnimationClips.Length == 0) return;
+
+        // Animation path hashes -> real bone paths.
+        //
+        // Unity's streamed/dense clip bindings reference bones by a hash of the path string,
+        // NOT by pathID. AssetStudio's AnimationClip does not parse its m_Avatar pointer (and
+        // inserting a read into that layout risks corrupting clip parsing), so we take the hash
+        // -> path table from every Avatar in the loaded files instead: each Avatar carries a
+        // transform-offset table of exactly these hashes.
+        //
+        // The previous code keyed this by transform pathID, which is a different key space
+        // entirely, so every binding fell through to an unmatchable "crc:<n>" and all
+        // animations exported empty.
+        if (s_animHashCache == null) s_animHashCache = BuildAnimHashMap(am);
+        var bonePaths = s_animHashCache;
+        if (bonePaths.Count > 0 && !_animHashLogged)
         {
-            if (kv.Value.m_GameObject != null && goByTransformPathId.TryGetValue(kv.Key, out var go))
-                bonePaths[(uint)kv.Key] = GetBonePathFromPathID(kv.Key);
+            _animHashLogged = true;
+            Console.WriteLine($"  [anim] hash->path entries: {bonePaths.Count}");
         }
 
         // Process each animation clip
         foreach (var clipPtr in controller.m_AnimationClips)
         {
             if (!clipPtr.TryGet<AssetStudio.AnimationClip>(out var clip)) continue;
-            
+
             // Extract tracks from the clip
             var tracks = AnimationExtractor.Extract(clip, bonePaths);
-            
-            // Attach to scene nodes
-            int channels = AnimationExtractor.AttachToScene(nodeByPath, clip.m_Name, tracks);
-            if (channels > 0)
-                Console.WriteLine($"[anim] {clip.m_Name}: {channels} channels");
+            if (tracks.Count == 0) continue;
+
+            // Keep the raw tracks: SharpGLTF's ToGltf2 has no animation stage, so these are
+            // written onto the finished model by GltfAnimationWriter after conversion.
+            outClips.Add((clip.m_Name ?? "clip", tracks));
         }
     }
 
-    private static string GetBonePathFromPathID(long pathID)
+    /// <summary>
+    /// Node path relative to <paramref name="rootPathId"/> (inclusive of the node itself),
+    /// matching the node tree the scene builder produces. An empty string means the node is
+    /// not under that root.
+    /// </summary>
+    private static string GetBonePathFromPathID(long pathID, long rootPathId)
     {
         if (!s_transformByPathId.TryGetValue(pathID, out var t)) return "";
-        
-        var path = "";
-        while (t != null && t.m_Father.TryGet<Transform>(out var parent))
+
+        var parts = new List<string>();
+        var cur = t;
+        int guard = 0;
+        while (cur != null && guard++ < 512)
         {
-            if (!string.IsNullOrEmpty(path)) path = "/" + path;
-            t.m_GameObject.TryGet<GameObject>(out var go);
-            path = (go?.m_Name ?? "unknown") + path;
-            t = parent;
+            cur.m_GameObject.TryGet<GameObject>(out var go);
+            parts.Add(go?.m_Name ?? "unknown");
+            if (cur.m_PathID == rootPathId) { parts.Reverse(); return string.Join("/", parts); }
+            if (!cur.m_Father.TryGet<Transform>(out var parent)) break;
+            if (!s_transformByPathId.ContainsKey(parent.m_PathID)) break;
+            cur = parent;
         }
-        return path;
+        return "";   // not under the exported root
     }
 
     private static PrefabResult ExportPrefab(GameObject rootGo, AssetsManager am, string outDir,
         bool recalcNormals, SourceMaterialResolver sourceResolver, bool withAnimations, bool stripTextures)
     {
-        var root = s_transformByPathId[rootGo.m_PathID];
+        // Use the GameObject's own Transform reference. Indexing s_transformByPathId (keyed by
+        // TRANSFORM pathIDs) with a GAMEOBJECT pathID is a type confusion: in Unity those are
+        // different IDs, so it only ever resolved by accident via pathID collisions between
+        // loaded files. When it missed, it threw KeyNotFoundException and aborted the entire
+        // prefab export - which is why rigged/skinned prefabs silently produced no .glb at all.
+        var root = rootGo.m_Transform;
         if (root == null) return null;
 
         var scene = new SceneBuilder();
         var modelNameHint = rootGo.m_Name;
-        var outPath = Path.Combine(outDir, $"{Sanitize(modelNameHint)}.glb");
+        var outPath = ClaimOutputPath(outDir, modelNameHint);
 
         var gosInTree = new HashSet<GameObject>();
         foreach (var kv in s_transformByPathId)
@@ -204,10 +338,24 @@ class PrefabExporter
             modelNameHint, ref nodeCount, ref meshCount, ref skinnedCount, topBoneLocal, ref hasPlaceholderMaterial);
 
         // Export animations if enabled
+        var animClips = new List<(string name, Dictionary<string, AnimationExtractor.Track> tracks)>();
         if (withAnimations)
         {
-            var nodeByPath = nodeByTransformPathId.ToDictionary(kv => GetBonePathFromPathID(kv.Key), kv => kv.Value);
-            ExportAnimations(scene, root, am, s_goByTransformPathId, nodeByPath);
+            // ToDictionary() THROWS on duplicate keys. Sibling GameObjects sharing a name
+            // produce identical paths (131 such transforms in mainmap alone), which aborted
+            // the entire prefab export. Build collision-safely, keeping the first node, and
+            // make the path relative to the exported root so it matches the glTF node tree.
+            var nodeByPath = new Dictionary<string, NodeBuilder>(StringComparer.Ordinal);
+            int dupPaths = 0;
+            foreach (var kv in nodeByTransformPathId)
+            {
+                var p = GetBonePathFromPathID(kv.Key, root.m_PathID);
+                if (p.Length == 0) continue;
+                if (!nodeByPath.TryAdd(p, kv.Value)) dupPaths++;
+            }
+            if (dupPaths > 0)
+                Console.WriteLine($"  [anim] {modelNameHint}: {dupPaths} duplicate bone paths (first node wins)");
+            ExportAnimations(scene, root, am, s_goByTransformPathId, nodeByPath, animClips);
         }
 
         var model = scene.ToGltf2(new SceneBuilderSchema2Settings
@@ -219,7 +367,37 @@ class PrefabExporter
             AllowArmatureDuplicatedNames = true,
         });
 
-        model.Save(outPath, new WriteSettings { ImageWriting = ResourceWriteMode.BufferView });
+        // Write animations onto the finished model. SharpGLTF's ToGltf2 drops NodeBuilder
+        // animation tracks entirely, so without this every exported GLB is animation-free.
+        int animChannels = 0, animClipsWritten = 0, animUnmatched = 0;
+        foreach (var (clipName, tracks) in animClips)
+        {
+            var ar = GltfAnimationWriter.Write(model, clipName, tracks);
+            if (ar.Animations > 0)
+            {
+                animClipsWritten++;
+                animChannels += ar.Channels;
+                animUnmatched += ar.TracksUnmatched;
+            }
+            foreach (var e in ar.WriteErrors)
+                Console.WriteLine($"[anim]   write error in '{clipName}': {e}");
+        }
+        if (animClips.Count > 0)
+        {
+            Console.WriteLine($"[anim] '{modelNameHint}': {animClipsWritten}/{animClips.Count} clips, " +
+                              $"{animChannels} channels, {animUnmatched} unmatched tracks");
+        }
+
+        // Share images between models instead of embedding a copy in each - see
+        // GltfImageDeduper for the measurements. Skipped when --embed-textures is passed.
+        var sharedImages = !s_embedImages && GltfImageDeduper.Externalize(model, outPath);
+
+        model.Save(outPath, new WriteSettings
+        {
+            ImageWriting = sharedImages
+                ? ResourceWriteMode.SatelliteFile
+                : ResourceWriteMode.BufferView,
+        });
 
         return new PrefabResult
         {
@@ -272,14 +450,25 @@ class PrefabExporter
         
         if (smrTpid == -1) return;
 
+        var boneSet = new HashSet<long>();
+        foreach (var sb in smr.m_Bones)
+            if (sb.TryGet<Transform>(out var sbt)) boneSet.Add(sbt.m_PathID);
+
         foreach (var b in smr.m_Bones)
         {
             if (!b.TryGet<Transform>(out var bt)) continue;
             
-            // Check if this is a top-level bone
-            bool top = bt.m_Father.m_PathID == 0 || 
-                       !smr.m_Bones.Any(sb => sb.TryGet<Transform>(out var sbt) && sbt.m_PathID == bt.m_Father.m_PathID);
+            // Check if this is a top-level bone (father is not itself a bone of this renderer)
+            bool top = bt.m_Father.m_PathID == 0 || !boneSet.Contains(bt.m_Father.m_PathID);
             if (!top) continue;
+
+            // CRITICAL: worldByPathId only holds transforms reachable from the exported root.
+            // If this bone's real Unity father IS in the exported tree, the node keeps its
+            // authored local TRS in WalkTransform and no override is needed - writing an
+            // SMR-relative TRS here would double-transform it (bone ends up warped).
+            // Only synthesize a relative transform when the true parent is absent, i.e. the
+            // bone has to be re-parented under the SMR node.
+            if (worldByPathId.ContainsKey(bt.m_Father.m_PathID)) continue;
 
             if (!worldByPathId.TryGetValue(bt.m_PathID, out var wBone)) continue;
             if (!worldByPathId.TryGetValue(smrTpid, out var smrWorld)) continue;
@@ -311,44 +500,6 @@ class PrefabExporter
         }
     }
 
-    private static bool IsFiniteMatrix(SN.Matrix4x4 m)
-    {
-        for (int row = 0; row < 4; row++)
-        {
-            for (int col = 0; col < 4; col++)
-            {
-                float val = GetMatrixElement(m, row, col);
-                if (float.IsNaN(val) || float.IsInfinity(val))
-                    return false;
-            }
-        }
-        return true;
-    }
-
-    private static float GetMatrixElement(SN.Matrix4x4 m, int row, int col)
-    {
-        switch ((row, col))
-        {
-            case (0, 0): return m.M11;
-            case (0, 1): return m.M12;
-            case (0, 2): return m.M13;
-            case (0, 3): return m.M14;
-            case (1, 0): return m.M21;
-            case (1, 1): return m.M22;
-            case (1, 2): return m.M23;
-            case (1, 3): return m.M24;
-            case (2, 0): return m.M31;
-            case (2, 1): return m.M32;
-            case (2, 2): return m.M33;
-            case (2, 3): return m.M34;
-            case (3, 0): return m.M41;
-            case (3, 1): return m.M42;
-            case (3, 2): return m.M43;
-            case (3, 3): return m.M44;
-            default: return 0f;
-        }
-    }
-
     private static void WalkTransform(Transform t, NodeBuilder parentNode,
         SceneBuilder scene, Dictionary<long, GameObject> goByTransformPathId,
         Dictionary<long, MeshFilter> meshFilterByGoPathId, Dictionary<long, SkinnedMeshRenderer> smrByGoPathId,
@@ -360,9 +511,16 @@ class PrefabExporter
         nodeCount++;
         if (!goByTransformPathId.TryGetValue(t.m_PathID, out var go)) go = null;
         var name = go?.m_Name ?? $"node_{t.m_PathID}";
-        var myPath = string.IsNullOrEmpty(parentNode?.Name) ? name : $"{parentNode.Name}/{name}";
 
         nodeByTransformPathId[t.m_PathID] = new NodeBuilder(name);
+
+        // Link the node into the transform hierarchy. This was MISSING entirely: parentNode was
+        // only ever used to build an unused path string, so every node was an orphan
+        // NodeBuilder. Bones were therefore never parented to each other, which made SharpGLTF
+        // throw "all joints must be part of the same node tree" and aborted every rigged prefab,
+        // and non-skinned hierarchies silently lost their nesting. Mirrors SceneExporter.
+        if (parentNode != null) parentNode.AddNode(nodeByTransformPathId[t.m_PathID]);
+        else scene.AddNode(nodeByTransformPathId[t.m_PathID]);
 
         // Handle top-level bones (skinned mesh roots)
         if (topBoneLocal != null && topBoneLocal.TryGetValue(t.m_PathID, out var tbLocal))
@@ -386,20 +544,115 @@ class PrefabExporter
                 Math.Abs(t.m_LocalScale.Z) < 1e-6f ? 1e-6f : t.m_LocalScale.Z);
         }
 
+        // A prefab is a REUSABLE asset: its scene root must be identity, because the scene that
+        // instances it supplies the placement via the instance node's own transform. Unity prefabs
+        // carry an authored root transform (270 of 400 sampled roots were non-identity - e.g.
+        // AlarmClock scale [100,100,100], AnimatableKobold at [-129.9, 50.9, 908.4]). Emitting
+        // that on the root AND letting the scene write the instance transform applied the
+        // placement twice, piling every prefab on top of the others in the exported map.
+        // The stripped transform is recorded and composed into each direct child's local TRS.
+        if (parentNode == null)
+        {
+            var rootT = CoordinateConverter.ConvertPosition(
+                t.m_LocalPosition.X, t.m_LocalPosition.Y, t.m_LocalPosition.Z);
+            var rootR = CoordinateConverter.ConvertRotation(t.m_LocalRotation);
+            var rootS = SafeScale(new SN.Vector3(
+                t.m_LocalScale.X, t.m_LocalScale.Y, t.m_LocalScale.Z));
+
+            bool rootIsIdentity =
+                Math.Abs(rootT.X) < 1e-6f && Math.Abs(rootT.Y) < 1e-6f && Math.Abs(rootT.Z) < 1e-6f &&
+                Math.Abs(rootR.X) < 1e-6f && Math.Abs(rootR.Y) < 1e-6f && Math.Abs(rootR.Z) < 1e-6f &&
+                Math.Abs(rootR.W - 1f) < 1e-6f &&
+                Math.Abs(rootS.X - 1f) < 1e-6f && Math.Abs(rootS.Y - 1f) < 1e-6f &&
+                Math.Abs(rootS.Z - 1f) < 1e-6f;
+
+            if (!rootIsIdentity)
+            {
+                nodeByTransformPathId[t.m_PathID].UseTranslation().Value = SN.Vector3.Zero;
+                nodeByTransformPathId[t.m_PathID].UseRotation().Value = SN.Quaternion.Identity;
+                nodeByTransformPathId[t.m_PathID].UseScale().Value = SN.Vector3.One;
+                s_rootPush[t.m_PathID] = (rootT, rootR, rootS);
+            }
+        }
+
+        // If our parent was a prefab root whose transform was stripped above, fold that
+        // transform into this (direct child's) local TRS so the geometry keeps its authored
+        // placement inside the prefab while the root itself stays identity.
+        if (t.m_Father.TryGet<Transform>(out var father) &&
+            s_rootPush.TryGetValue(father.m_PathID, out var push))
+        {
+            var nb = nodeByTransformPathId[t.m_PathID];
+            var curT = nb.Translation?.Value ?? SN.Vector3.Zero;
+            var curR = nb.Rotation?.Value ?? SN.Quaternion.Identity;
+            var curS = nb.Scale?.Value ?? SN.Vector3.One;
+
+            // ROTATION ONLY.
+            //
+            // This used to push the whole stripped root TRS:
+            //     p = push.T + rotate(push.R, curT * (curS * push.S));  s = curS * push.S
+            // but a prefab instance's transform REPLACES the prefab asset root's, so the .tscn
+            // node already carries the root's placement. push.T and push.S were counted twice:
+            // measured on a real export, AlarmClock came out 100 x 100 = 10000 (wanted 100) and
+            // Crystal_1 100 x 56.2 = 5621. push.T is the same mistake and is the visible gap
+            // between prefab instances. Only the rotation belongs here - the orientation is the
+            // part the asset owns, the placement is the instance's.
+            //
+            // The translation is still rotated by push.R so the child's offset stays expressed
+            // in the same frame as its new orientation.
+            var p = SN.Vector3.Transform(curT, push.R);
+            var q = push.R * curR;
+
+            nb.UseTranslation().Value = p;
+            nb.UseRotation().Value = SN.Quaternion.Normalize(q);
+            nb.UseScale().Value = SafeScale(curS);
+        }
+
         // Attach meshes
+        //
+        // The stripped root transform is normally folded into each direct child, but a prefab
+        // whose root GameObject carries the geometry ITSELF has no such child to hold it. That
+        // is every Z-up .blend/.fbx import, because Unity leaves the axis fix on the prefab
+        // root and hangs the MeshFilter on that same GameObject. The result was a GLB holding
+        // two different orientations at once - DoubleLocker.glb had the locker body on an
+        // identity root (raw Z-up data) while LockerDoorLeft/Right, which did get the fold,
+        // stood at 90 degrees. Give the root's own mesh the same treatment the children get:
+        // a synthetic child carrying the stripped transform, so one GLB is self-consistent.
+        //
+        // This does NOT change what the .tscn instances: their node already carries the full
+        // Unity transform, which is why the map renders correctly today. It only makes the GLB
+        // usable as a standalone prefab in a new scene.
+        var geometryNode = nodeByTransformPathId[t.m_PathID];
+        bool rootCarriesGeometry = go != null &&
+            (meshFilterByGoPathId.ContainsKey(go.m_PathID) || smrByGoPathId.ContainsKey(go.m_PathID));
+
+        if (parentNode == null && rootCarriesGeometry && s_rootPush.TryGetValue(t.m_PathID, out var rootPush))
+        {
+            // Rotation only, same reasoning as the child fold above: the instance node
+            // supplies the root's placement. Carrying push.S here as well is what inflated
+            // every mesh-on-root prefab by the root's scale factor (AlarmClock 100x too big).
+            var synth = new NodeBuilder(name + "_geometry");
+            synth.UseTranslation().Value = SN.Vector3.Zero;
+            synth.UseRotation().Value = rootPush.R;
+            synth.UseScale().Value = SN.Vector3.One;
+            nodeByTransformPathId[t.m_PathID].AddNode(synth);
+            geometryNode = synth;
+            s_rootGeometryRefolded++;
+        }
+
         if (go != null)
         {
             // MeshFilter meshes
             if (meshFilterByGoPathId.TryGetValue(go.m_PathID, out var filter))
                 if (filter.m_Mesh.TryGet<ASMesh>(out var mesh))
-                    ExportMesh(scene, nodeByTransformPathId[t.m_PathID], mesh, go, rendererByGoPathId,
+                    ExportMesh(scene, geometryNode, mesh, go, rendererByGoPathId,
                         sourceResolver, modelNameHint, recalcNormals, ref meshCount, ref hasPlaceholderMaterial);
 
             // SkinnedMeshRenderer meshes
             if (smrByGoPathId.TryGetValue(go.m_PathID, out var smr))
                 if (smr.m_Mesh.TryGet<ASMesh>(out var skinnedMesh))
-                    ExportSkinnedMesh(scene, nodeByTransformPathId[t.m_PathID], smr, skinnedMesh,
-                        rendererByGoPathId, sourceResolver, modelNameHint, ref skinnedCount, ref hasPlaceholderMaterial);
+                    ExportSkinnedMesh(scene, geometryNode, smr, skinnedMesh,
+                        rendererByGoPathId, sourceResolver, modelNameHint, ref skinnedCount, ref hasPlaceholderMaterial,
+                        nodeByTransformPathId, topBoneLocal);
         }
 
         // Recurse
@@ -428,7 +681,8 @@ class PrefabExporter
 
     private static void ExportSkinnedMesh(SceneBuilder scene, NodeBuilder node, SkinnedMeshRenderer smr,
         ASMesh mesh, Dictionary<long, List<Component>> rendererByGoPathId, SourceMaterialResolver sourceResolver,
-        string modelNameHint, ref int skinnedCount, ref bool hasPlaceholderMaterial)
+        string modelNameHint, ref int skinnedCount, ref bool hasPlaceholderMaterial,
+        Dictionary<long, NodeBuilder> nodeByTransformPathId, Dictionary<long, SN.Matrix4x4> topBoneLocal)
     {
         var (mats, placeholder) = TryGetMaterialsForGo(rendererByGoPathId, smr.m_GameObject.m_PathID, sourceResolver, modelNameHint ?? mesh.m_Name);
         if (placeholder) hasPlaceholderMaterial = true;
@@ -437,27 +691,106 @@ class PrefabExporter
 
         if (built == null || built.SkinJoints == null) return;
 
-        // Build joint list
-        var joints = new List<(NodeBuilder, SN.Matrix4x4)>();
+        // Joints must be the REAL bone nodes from the walked transform tree, so the exported
+        // GLB carries a real skeleton (parent/child bone hierarchy) that Godot can turn into
+        // a Skeleton3D and that animation channels can target. Creating fresh identity
+        // "Bone_N" leaves here produced a skin with no hierarchy at all.
+        var joints = new List<(NodeBuilder, SN.Matrix4x4)>(built.SkinJoints.Count);
+        int synthesized = 0;
+
         for (int b = 0; b < built.SkinJoints.Count; b++)
         {
-            var inverseBindMatrix = built.SkinJoints[b].InverseBindMatrix;
-            if (!IsFiniteMatrix(inverseBindMatrix))
+            var ibm = built.SkinJoints[b].InverseBindMatrix;
+            bool ibmOk = IsFiniteMatrix(ibm) && IsValidIdentityColumn4(ibm) && !IsDegenerateMatrix(ibm);
+            if (!ibmOk)
             {
-                Console.WriteLine($"  [skinned] Invalid Matrix. Fail: IdentityColumn4 (Parameter 'joints[{b}]')");
-                continue;
+                Console.WriteLine($"  [skinned] Invalid joint matrix {b} for '{built.Builder.Name}', using identity");
+                ibm = SN.Matrix4x4.Identity;
             }
 
-            var jointNode = new NodeBuilder($"Bone_{b}");
-            node.AddNode(jointNode);
-            joints.Add((jointNode, inverseBindMatrix));
+            NodeBuilder jointNode = null;
+            if (b < smr.m_Bones.Length && smr.m_Bones[b].TryGet<Transform>(out var boneT))
+                nodeByTransformPathId.TryGetValue(boneT.m_PathID, out jointNode);
+
+            if (jointNode == null)
+            {
+                // Bone lives outside the exported subtree. Hang it off the renderer node using
+                // the SMR-relative transform computed in BuildTopBoneLocal.
+                string nm = $"Bone_{b}";
+                jointNode = new NodeBuilder(nm);
+                if (b < smr.m_Bones.Length && smr.m_Bones[b].TryGet<Transform>(out var bt2)
+                    && topBoneLocal != null && topBoneLocal.TryGetValue(bt2.m_PathID, out var loc)
+                    && IsFiniteMatrix(loc))
+                {
+                    SN.Matrix4x4.Decompose(loc, out var scl, out var rot, out var trn);
+                    jointNode.UseTranslation().Value = trn;
+                    jointNode.UseRotation().Value = rot;
+                    jointNode.UseScale().Value = SafeScale(scl);
+                }
+                node.AddNode(jointNode);
+                synthesized++;
+            }
+
+            joints.Add((jointNode, ibm));
         }
+
+        if (synthesized > 0)
+            Console.WriteLine($"  [skinned] '{modelNameHint}': {synthesized}/{built.SkinJoints.Count} joints had no node in the exported tree");
 
         if (joints.Count > 0)
         {
             scene.AddSkinnedMesh(built.Builder, joints.ToArray());
             skinnedCount++;
         }
+    }
+
+    /// <summary>Guard against zero/denormal scale collapsing a bone to a plane or point.</summary>
+    private static SN.Vector3 SafeScale(SN.Vector3 s) => new SN.Vector3(
+        Math.Abs(s.X) < 1e-6f ? 1e-6f : s.X,
+        Math.Abs(s.Y) < 1e-6f ? 1e-6f : s.Y,
+        Math.Abs(s.Z) < 1e-6f ? 1e-6f : s.Z);
+
+    private static bool IsFiniteMatrix(SN.Matrix4x4 m)
+    {
+        // Check all 16 elements for finiteness (M11..M44 = row-major storage)
+        if (!float.IsFinite(m.M11) || !float.IsFinite(m.M12) || !float.IsFinite(m.M13) || !float.IsFinite(m.M14)) return false;
+        if (!float.IsFinite(m.M21) || !float.IsFinite(m.M22) || !float.IsFinite(m.M23) || !float.IsFinite(m.M24)) return false;
+        if (!float.IsFinite(m.M31) || !float.IsFinite(m.M32) || !float.IsFinite(m.M33) || !float.IsFinite(m.M34)) return false;
+        if (!float.IsFinite(m.M41) || !float.IsFinite(m.M42) || !float.IsFinite(m.M43) || !float.IsFinite(m.M44)) return false;
+        return true;
+    }
+
+    private static bool IsValidIdentityColumn4(SN.Matrix4x4 m)
+    {
+        // glTF spec requires fourth column to be [0, 0, 0, 1]
+        if (m.M14 != 0 || m.M24 != 0 || m.M34 != 0 || Math.Abs(m.M44 - 1) > 1e-5f)
+            return false;
+        return true;
+    }
+
+    private static bool IsDegenerateMatrix(SN.Matrix4x4 m)
+    {
+        // System.Numerics.Matrix4x4 stores as M11..M44 (row-major storage)
+        const float epsilon = 1e-6f;
+
+        // Check if any row has small norm - indicates loss of dimensionality
+        var r0 = Math.Sqrt(m.M11*m.M11 + m.M12*m.M12 + m.M13*m.M13 + m.M14*m.M14);
+        var r1 = Math.Sqrt(m.M21*m.M21 + m.M22*m.M22 + m.M23*m.M23 + m.M24*m.M24);
+        var r2 = Math.Sqrt(m.M31*m.M31 + m.M32*m.M32 + m.M33*m.M33 + m.M34*m.M34);
+
+        if (r0 < epsilon || r1 < epsilon || r2 < epsilon) return true;
+
+        // Check for non-orthogonality - rotation matrices should have orthogonal axes
+        // For unit-length rows, dot products between different axes should be near 0
+        // Check for non-orthogonality of the 3x3 basis. Only the upper-left block may take
+        // part: folding the M4x translation terms in made large bone offsets push the dot
+        // product past 0.9 and get perfectly healthy matrices rejected as degenerate.
+        var dot01 = m.M11*m.M12 + m.M21*m.M22 + m.M31*m.M32;
+        var dot02 = m.M11*m.M13 + m.M21*m.M23 + m.M31*m.M33;
+        var dot12 = m.M12*m.M13 + m.M22*m.M23 + m.M32*m.M33;
+
+        // If dot products are close to 1, axes have collapsed (non-orthogonal)
+        return Math.Abs(dot01) > 0.9f || Math.Abs(dot02) > 0.9f || Math.Abs(dot12) > 0.9f;
     }
 
     private static (MaterialBuilder[] mats, bool hasPlaceholder) TryGetMaterialsForGo(
@@ -518,6 +851,8 @@ class PrefabExporter
 
     private static bool IsPlaceholderMaterial(MaterialBuilder mat)
     {
+        // BuildMaterialArray can hand back nulls for unresolvable material slots.
+        if (mat == null) return false;
         // Placeholder materials typically have default gray color and no textures.
         // Check material extras for Unity provenance - auto-imported materials often
         // have specific shader names that indicate they're placeholders.
@@ -549,5 +884,49 @@ class PrefabExporter
         foreach (var c in Path.GetInvalidFileNameChars())
             name = name.Replace(c, '_');
         return name;
+    }
+
+    /// <summary>
+    /// Initialize static collections for cross-references between assets.
+    /// Call this before any parallel export tasks to avoid race conditions.
+    /// </summary>
+    public static void InitializeStaticCollections(AssetsManager am)
+    {
+        s_transformByPathId = new Dictionary<long, Transform>();
+        s_goByTransformPathId = new Dictionary<long, GameObject>();
+        s_meshFilterByGoPathId = new Dictionary<long, MeshFilter>();
+        s_rendererByGoPathId = new Dictionary<long, List<Component>>();
+        s_smrByGoPathId = new Dictionary<long, SkinnedMeshRenderer>();
+        s_rootPush = new Dictionary<long, (SN.Vector3 T, SN.Quaternion R, SN.Vector3 S)>();
+        s_rootGeometryRefolded = 0;
+
+        foreach (var f in am.assetsFileList)
+            foreach (var o in f.Objects)
+            {
+                switch (o)
+                {
+                    case GameObject go: break;
+                    case Transform t:
+                        s_transformByPathId[t.m_PathID] = t;
+                        if (t.m_GameObject.TryGet<GameObject>(out var tgo))
+                            s_goByTransformPathId[t.m_PathID] = tgo;
+                        break;
+                    case MeshRenderer mr:
+                        if (mr.m_GameObject.TryGet<GameObject>(out var mrGo))
+                            Add(s_rendererByGoPathId, mrGo.m_PathID, mr);
+                        break;
+                    case MeshFilter filter:
+                        if (filter.m_GameObject.TryGet<GameObject>(out var filterGo))
+                            s_meshFilterByGoPathId[filterGo.m_PathID] = filter;
+                        break;
+                    case SkinnedMeshRenderer smr:
+                        if (smr.m_GameObject.TryGet<GameObject>(out var smrGo))
+                        {
+                            Add(s_rendererByGoPathId, smrGo.m_PathID, smr);
+                            s_smrByGoPathId[smrGo.m_PathID] = smr;
+                        }
+                        break;
+                }
+            }
     }
 }

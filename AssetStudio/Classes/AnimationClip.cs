@@ -93,24 +93,39 @@ namespace AssetStudio
 
         public float[] UnpackFloats(int itemCountInChunk, int chunkStride, int start = 0, int numChunks = -1)
         {
+            if (m_NumItems == 0 || m_Data == null || m_Data.Length == 0)
+                return Array.Empty<float>();
+            if (start < 0 || start >= m_NumItems)
+                throw new ArgumentOutOfRangeException(nameof(start), "Start index out of bounds.");
+            if (numChunks == -1)
+                numChunks = (int)m_NumItems / itemCountInChunk;
+            if (numChunks <= 0)
+                return Array.Empty<float>();
+
             int bitPos = m_BitSize * start;
             int indexPos = bitPos / 8;
             bitPos %= 8;
+            if (indexPos >= m_Data.Length)
+                throw new IndexOutOfRangeException("Bit position exceeds data length.");
 
             float scale = 1.0f / m_Range;
-            if (numChunks == -1)
-                numChunks = (int)m_NumItems / itemCountInChunk;
             var end = chunkStride * numChunks / 4;
-            var data = new List<float>();
-            for (var index = 0; index != end; index += chunkStride / 4)
+            var data = new List<float>(end * itemCountInChunk);
+
+            for (var index = 0; index < end; index += chunkStride / 4)
             {
                 for (int i = 0; i < itemCountInChunk; ++i)
                 {
-                    uint x = 0;
+                    if (indexPos >= m_Data.Length)
+                        throw new IndexOutOfRangeException("Index position exceeds data length.");
 
+                    uint x = 0;
                     int bits = 0;
                     while (bits < m_BitSize)
                     {
+                        if (indexPos >= m_Data.Length)
+                            throw new IndexOutOfRangeException("Bitstream parsing exceeded data bounds.");
+
                         x |= (uint)((m_Data[indexPos] >> bitPos) << bits);
                         int num = Math.Min(m_BitSize - bits, 8 - bitPos);
                         bitPos += num;
@@ -150,15 +165,24 @@ namespace AssetStudio
 
         public int[] UnpackInts()
         {
+            if (m_NumItems == 0 || m_Data == null || m_Data.Length == 0)
+                return Array.Empty<int>();
+
             var data = new int[m_NumItems];
             int indexPos = 0;
             int bitPos = 0;
             for (int i = 0; i < m_NumItems; i++)
             {
+                if (indexPos >= m_Data.Length)
+                    throw new IndexOutOfRangeException("Index position exceeds data length.");
+
                 int bits = 0;
                 data[i] = 0;
                 while (bits < m_BitSize)
                 {
+                    if (indexPos >= m_Data.Length)
+                        throw new IndexOutOfRangeException("Bitstream parsing exceeded data bounds.");
+
                     data[i] |= (m_Data[indexPos] >> bitPos) << bits;
                     int num = Math.Min(m_BitSize - bits, 8 - bitPos);
                     bitPos += num;
@@ -348,6 +372,11 @@ namespace AssetStudio
     {
         public Vector3 m_Center;
         public Vector3 m_Extent;
+
+        /// <summary>For synthetic AABBs (see BuiltinPrimitives); fields set by the caller.</summary>
+        public AABB()
+        {
+        }
 
         public AABB(ObjectReader reader)
         {
