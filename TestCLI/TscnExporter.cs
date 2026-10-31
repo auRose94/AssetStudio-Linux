@@ -37,6 +37,7 @@ using ASMatrix = AssetStudio.Matrix4x4;
 using SharpGLTF.Materials;
 using System;
 using System.Collections.Generic;
+using System.Collections.Specialized;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -69,6 +70,15 @@ class TscnExporter
         public int BakedDuplicatesSuppressed;  // renderers collapsed onto an already-emitted blob
         public int BakedPrefabMatched;      // baked GOs handled by a prefab instance instead
         public int RecoveredDistinctMeshes;    // distinct original meshes recovered via collider
+        public long BlobMaterialSlots;         // blob submesh slots given a material (out of the count below)
+        public long BlobMaterialSlotCount;     // blob submesh slots covered by the ownership map
+        // ---- MonoBehaviour container emission (MonoBehaviourContainer.gd children) ----
+        public int MonoBehaviours;             // container nodes emitted
+        public int MonoClassResolved;          // real script class name resolved via MonoScript
+        public int MonoGuidResolved;           // script guid found in guid_assets.json
+        public int MonoScriptUnresolved;       // m_Script PPtr did not resolve -> "MonoBehaviour" fallback
+        public int MonoNoFields;               // typetree missing -> minimal typed-fields dict
+        public int MonoNameCollisions;         // container name collided with an existing node name
         public long Bytes;
         public string Error = null;
         public List<string> Warnings = new List<string>();
@@ -79,9 +89,11 @@ class TscnExporter
     {
         public string Name;
         public string Parent;     // "." for direct children of the root
-        public string Kind;       // "container" | "instance" | "mesh"
+        public string Kind;       // "container" | "instance" | "mesh" | "meshinstance" | "mono"
         public string ExtId;      // assigned for instance/mesh
         public string MeshKey;    // set for mesh nodes (index into mesh order)
+        public bool TopLevel;     // ignore the parent's transform (static-batched blobs)
+        public List<string> Props; // verbatim property lines (Kind == "mono")
         public float[] B = new float[9];
         public float[] O = new float[3];
     }
@@ -104,15 +116,252 @@ class TscnExporter
     /// </summary>
     public static bool PrefabAudit;
 
-    /// <summary>What a prefab GLB says about the Unity mesh it was built from.</summary>
+    /// <summary>
+    /// Emit Rx(180) on the synthetic _mesh child for Quake BSP entities.
+    ///
+    /// Reproduces what the hand-fixed reference scene does, and is OFF by default because the
+    /// direction could not be verified - see the note by IsBspEntity below.
+    /// </summary>
+    public static bool BspBrushChildFlip;
+
+    public static int BspBrushChildFlips;
+
+    // ---------------------------------------------------- MonoBehaviour emission
+    //
+    // Every MonoBehaviour on every exported GameObject is emitted as a child node
+    // running the port's generic container script (MonoBehaviourContainer.gd):
+    //
+    //   [node name="{ClassName}" type="Node3D" parent="{path}"]
+    //    script = ExtResource("N")                ; res://KoboldKare/Scripts/MonoBehaviourContainer.gd
+    //    unity_class = "{RealUnityClassName}"     ; from the MonoScript, guid-resolved via the catalog
+    //    unity_guid = "{script guid}"
+    //    fields = { full serialized field dict }
+    //
+    // The fields dict reproduces the shape the old DB-driven exporter wrote (see
+    // Output2/prefabs/DragonMailboxPrefab.tscn): PPtr refs as {"fileID": N} (same-file),
+    // script refs as GUID strings, nested dicts/lists as Godot literals, x/y/z-only
+    // dicts as Vector3(...), r/g/b dicts as Color(...). External refs we cannot
+    // guid-resolve keep their identity as {"fileID": N, "file": "CAB-..."}.
+
+    /// <summary>Master switch (--no-mono on the --tscn path). On by default: without it a
+    /// freshly exported map can never grow gameplay, because no component data ships.</summary>
+    public static bool EmitMonoBehaviours = true;
+
+    /// <summary>res:// path of the container script, relative to the target Godot project.
+    /// The port keeps it at KoboldKare/Scripts/MonoBehaviourContainer.gd (Output2 tree),
+    /// the same path every old prefab .tscn references.</summary>
+    public static string ContainerScriptResPath = "res://KoboldKare/Scripts/MonoBehaviourContainer.gd";
+
+    /// <summary>Prebuilt catalog guid -> {class, path, kind} (Output2/asset_catalog/
+    /// guid_assets.json). Bundles do not carry .cs meta guids, so script guids are
+    /// recovered by REVERSE lookup on the MonoScript's class name (kind == "cs" rows;
+    /// only one duplicated script class name exists in the catalog: RichTextHelper).</summary>
+    public static string GuidMapPath = "/home/rose/Work/kodot-kare/Output2/asset_catalog/guid_assets.json";
+
+    static Dictionary<string, string> s_guidByScriptClass;
+    static bool s_guidMapAttempted;
+    static readonly object s_guidMapLock = new object();
+
+    /// <summary>class name -> script guid, from guid_assets.json (cs rows only). Loaded
+    /// once per process; a missing/unreadable map degrades to guid-less containers.</summary>
+    static Dictionary<string, string> ScriptClassToGuid()
+    {
+        lock (s_guidMapLock)
+        {
+            if (s_guidMapAttempted) return s_guidByScriptClass;
+            s_guidMapAttempted = true;
+            s_guidByScriptClass = new Dictionary<string, string>(StringComparer.Ordinal);
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(GuidMapPath));
+                foreach (var kv in doc.RootElement.EnumerateObject())
+                {
+                    if (!kv.Value.TryGetProperty("kind", out var kind) || kind.GetString() != "cs")
+                        continue;
+                    if (!kv.Value.TryGetProperty("class", out var clsEl)) continue;
+                    var cls = clsEl.GetString();
+                    if (string.IsNullOrEmpty(cls)) continue;
+                    // A duplicated class name keeps the first guid deterministically.
+                    if (!s_guidByScriptClass.ContainsKey(cls)) s_guidByScriptClass[cls] = kv.Name;
+                }
+                Console.WriteLine($"[tscn] guid map: {s_guidByScriptClass.Count} script class(es) from {GuidMapPath}");
+            }
+            catch (Exception e)
+            {
+                Console.WriteLine($"[tscn] WARN guid map unreadable ({e.Message}); " +
+                                  "MonoBehaviour containers will carry no script guids");
+            }
+            return s_guidByScriptClass;
+        }
+    }
+
+    /// <summary>Per-export context for converting serialized values into Godot literals.</summary>
+    class MonoEmitCtx
+    {
+        public AssetsManager Am;
+        public SerializedFile SceneFile;              // file owning the MonoBehaviour
+        public Dictionary<string, string> ClassToGuid;
+        public int GuidRefs;                          // PPtrs rendered as guid strings
+    }
+
+    static string GdString(string s)
+        => "\"" + (s ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"")
+                          .Replace("\n", "\\n").Replace("\r", "\\r").Replace("\t", "\\t") + "\"";
+
+    // %.6g equivalent (the old DB emitter used Python :.6g; keeps files small and
+    // matches values like 3.40282e+38 seen in the old prefab exports).
+    static string GdFloat(double v)
+    {
+        if (double.IsNaN(v) || double.IsInfinity(v)) return "0";
+        return v.ToString("G6", CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>One serialized value -> a Godot .tscn literal, mirroring the old
+    /// emit_tscn._gd_literal rules (Vector3/Color folding, nested dicts, guid strings).</summary>
+    static string GdLiteral(object v, MonoEmitCtx ctx)
+    {
+        if (v == null) return "null";
+        if (v is bool b) return b ? "true" : "false";
+        if (v is string s) return GdString(s);
+        if (v is char c) return GdString(c.ToString());
+        if (v is float || v is double || v is decimal) return GdFloat(Convert.ToDouble(v));
+        if (v.GetType().IsPrimitive) return Convert.ToString(v, CultureInfo.InvariantCulture); // ints
+        if (v is byte[] bytes) return GdString($"byte[{bytes.Length}]");   // TypelessData blob
+        if (v is OrderedDictionary d) return GdDictLiteral(d, ctx);
+        if (v is List<KeyValuePair<object, object>> map)                     // serialized Dictionary<K,V>
+            return "[" + string.Join(", ", map.Select(kv =>
+                "[" + GdLiteral(kv.Key, ctx) + ", " + GdLiteral(kv.Value, ctx) + "]")) + "]";
+        if (v is System.Collections.IEnumerable en)                           // arrays/vectors
+            return "[" + string.Join(", ", en.Cast<object>().Select(x => GdLiteral(x, ctx))) + "]";
+        return GdString(v.ToString());
+    }
+
+    static string GdDictLiteral(OrderedDictionary d, MonoEmitCtx ctx)
+    {
+        // PPtr {m_FileID, m_PathID} -> the old export's ref forms.
+        if (d.Contains("m_FileID") && d.Contains("m_PathID"))
+            return GdPPrLiteral(d, ctx);
+        // {x,y,z}-only dict -> Vector3 (the old emitter's folding rule).
+        if (d.Contains("x") && d.Contains("y") && d.Contains("z") && d.Count <= 3)
+            return $"Vector3({GdLiteral(d["x"], ctx)}, {GdLiteral(d["y"], ctx)}, {GdLiteral(d["z"], ctx)})";
+        // {r,g,b[,a]} -> Color.
+        if (d.Contains("r") && d.Contains("g") && d.Contains("b"))
+            return $"Color({GdLiteral(d["r"], ctx)}, {GdLiteral(d["g"], ctx)}, " +
+                   $"{GdLiteral(d["b"], ctx)}, {GdLiteral(d.Contains("a") ? d["a"] : 1, ctx)})";
+        var sb = new StringBuilder("{");
+        bool first = true;
+        foreach (System.Collections.DictionaryEntry kv in d)
+        {
+            if (!first) sb.Append(", ");
+            first = false;
+            sb.Append(GdString(kv.Key?.ToString())).Append(": ").Append(GdLiteral(kv.Value, ctx));
+        }
+        return sb.Append("}").ToString();
+    }
+
+    /// <summary>
+    /// PPtr dict -> old-export ref literal:
+    ///   null ref            -> {"fileID": 0}
+    ///   same-file ref       -> {"fileID": N}
+    ///   external ref to a script whose guid the catalog knows -> "guid"
+    ///   other external ref  -> {"fileID": N, "file": "CAB-..."}   (identity kept)
+    /// </summary>
+    static string GdPPrLiteral(OrderedDictionary d, MonoEmitCtx ctx)
+    {
+        int fid = Convert.ToInt32(d["m_FileID"], CultureInfo.InvariantCulture);
+        long pid = Convert.ToInt64(d["m_PathID"], CultureInfo.InvariantCulture);
+        if (pid == 0) return "{\"fileID\": 0}";
+        if (fid == 0) return "{\"fileID\": " + pid.ToString(CultureInfo.InvariantCulture) + "}";
+        var extName = fid - 1 < ctx.SceneFile.m_Externals.Count
+            ? ctx.SceneFile.m_Externals[fid - 1].fileName : null;
+        if (extName != null)
+        {
+            var targetFile = ctx.Am.assetsFileList.FirstOrDefault(
+                f => string.Equals(f.fileName, extName, StringComparison.OrdinalIgnoreCase));
+            if (targetFile != null && targetFile.ObjectsDic.TryGetValue(pid, out var obj) &&
+                obj is MonoScript ms)
+            {
+                var full = string.IsNullOrEmpty(ms.m_Namespace)
+                    ? ms.m_ClassName : ms.m_Namespace + "." + ms.m_ClassName;
+                if (ctx.ClassToGuid.TryGetValue(full, out var g) ||
+                    ctx.ClassToGuid.TryGetValue(ms.m_ClassName, out g))
+                {
+                    ctx.GuidRefs++;
+                    return GdString(g);
+                }
+            }
+        }
+        return "{\"fileID\": " + pid.ToString(CultureInfo.InvariantCulture) +
+               (extName != null ? ", \"file\": " + GdString(extName) : "") + "}";
+    }
+
+    /// <summary>Class name for a MonoBehaviour's script, or null when the PPtr does not
+    /// resolve (monoscripts bundle not loaded / dangling reference).</summary>
+    static MonoScript ResolveScript(MonoBehaviour mb)
+    {
+        try { return mb?.m_Script != null && mb.m_Script.TryGet(out var ms) ? ms : null; }
+        catch { return null; }
+    }
+
+    static string ScriptGuidOf(MonoScript ms, Dictionary<string, string> classToGuid)
+    {
+        if (ms == null || string.IsNullOrEmpty(ms.m_ClassName)) return null;
+        var full = string.IsNullOrEmpty(ms.m_Namespace)
+            ? ms.m_ClassName : ms.m_Namespace + "." + ms.m_ClassName;
+        return classToGuid.TryGetValue(full, out var g) || classToGuid.TryGetValue(ms.m_ClassName, out g)
+            ? g : null;
+    }
+
+
+    /// <summary>
+    /// Quake/HL2 BSP entity names, from the hand-fixed reference's 2249 Rx(180) children:
+    /// func_detail 1123, worldspawn 1034, prop_static 53, info_overlay 11, func_brush 10,
+    /// prop_dynamic 5, prop_physics 4, and one each of func_illusionary, func_ladder and
+    /// func_reflective_glass.
+    ///
+    /// The 133 remaining prop_static in that file carry individually-chosen rotations, so they
+    /// are deliberately NOT in this list: a per-object eyeballed value is not a rule and cannot
+    /// be reproduced.
+    ///
+    /// CAVEAT - the direction is unverified and one case argues it is backwards. For
+    /// worldspawn_7595, which the reference also gives Rx(180): Unity's mesh is a Z-thin slab
+    /// with +Z normals on a -90 deg X node, so in Unity it faces up; our export reproduces the
+    /// same AABB exactly (so it is not double-mirrored) with the node at Rx(+90) and the normal
+    /// at -Z, which also faces up WITHOUT a child rotation. Adding Rx(180) there would make a
+    /// floor a ceiling. Hence a flag to A/B rather than a default.
+    /// </summary>
+    static readonly string[] s_bspPrefixes =
+    {
+        "func_detail", "func_brush", "func_illusionary", "func_ladder",
+        "func_reflective_glass", "func_door", "func_door_rotating", "func_breakable",
+        "func_train", "func_pendulum", "func_rotating", "func_wall", "func_wall_toggle",
+        "func_plat", "func_plat", "func_conveyor", "func_conveyor_belt",
+        "worldspawn", "info_overlay", "info_intermission", "info_null",
+        "prop_static", "prop_dynamic", "prop_physics", "prop_explodable",
+    };
+
+    static bool IsBspEntity(string rawName)
+    {
+        if (string.IsNullOrEmpty(rawName)) return false;
+        foreach (var pre in s_bspPrefixes)
+            if (rawName.StartsWith(pre, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
+    /// <summary>Rx(180) as a Godot column-major basis: diag(1,-1,-1), no translation.</summary>
+    static readonly float[] s_flip180Basis = { 1, 0, 0, 0, -1, 0, 0, 0, -1 };
+    static readonly float[] s_flip180Origin = { 0, 0, 0 };
+
+    /// <summary>What a prefab GLB says about the Unity meshes it was built from.</summary>
     public readonly struct PrefabMeshInfo
     {
-        public readonly string Name;        // sourceMeshName
+        public readonly string Name;        // sourceMeshName of the FIRST mesh
         public readonly string File;        // sourceMeshFile  (asset file name)
-        public readonly long PathId;        // sourceMeshPathId (exact asset identity)
-        public PrefabMeshInfo(string name, string file, long pathId)
+        public readonly long PathId;        // sourceMeshPathId of the first mesh
+        public readonly long[] AllPathIds;  // content-addressed pathIDs of ALL meshes it carries
+        public PrefabMeshInfo(string name, string file, long pathId, long[] allIds)
         {
-            Name = name; File = file; PathId = pathId;
+            Name = name; File = file; PathId = pathId; AllPathIds = allIds;
         }
     }
 
@@ -135,20 +384,23 @@ class TscnExporter
                 if (type != 0x4E4F534A) continue;                  // "JSON"
                 var json = System.Text.Encoding.UTF8.GetString(br.ReadBytes((int)len));
                 using var doc = System.Text.Json.JsonDocument.Parse(json);
-                if (!doc.RootElement.TryGetProperty("meshes", out var meshes) ||
-                    meshes.GetArrayLength() == 0) continue;
-                var e0 = meshes[0];
-                string nm = e0.TryGetProperty("name", out var n1) ? n1.GetString() ?? "" : "";
-                string file = "";
-                long pathId = 0;
-                if (e0.TryGetProperty("extras", out var ex) && ex.ValueKind == JsonValueKind.Object)
+                if (!doc.RootElement.TryGetProperty("meshes", out var meshes)) continue;
+                int meshN = meshes.GetArrayLength();
+                var nm = ""; var file = ""; long pathId = 0;
+                var allIds = new long[meshN];
+                for (int mi = 0; mi < meshN; mi++)
                 {
-                    if (ex.TryGetProperty("sourceMeshFile", out var f1)) file = f1.GetString() ?? "";
-                    if (ex.TryGetProperty("sourceMeshPathId", out var p1) &&
-                        p1.ValueKind == JsonValueKind.Number) pathId = p1.GetInt64();
-                    if (ex.TryGetProperty("sourceMeshName", out var s1)) nm = s1.GetString() ?? nm;
+                    var e0 = meshes[mi];
+                    if (mi == 0 && e0.TryGetProperty("name", out var n1)) nm = n1.GetString() ?? "";
+                    if (e0.TryGetProperty("extras", out var ex) && ex.ValueKind == JsonValueKind.Object)
+                    {
+                        if (mi == 0 && ex.TryGetProperty("sourceMeshFile", out var f1)) file = f1.GetString() ?? "";
+                        if (ex.TryGetProperty("sourceMeshPathId", out var p1) &&
+                            p1.ValueKind == JsonValueKind.Number) allIds[mi] = p1.GetInt64();
+                        if (mi == 0) pathId = allIds[mi];
+                    }
                 }
-                map[Path.GetFileNameWithoutExtension(f)] = new PrefabMeshInfo(nm, file, pathId);
+                map[Path.GetFileNameWithoutExtension(f)] = new PrefabMeshInfo(nm, file, pathId, allIds);
             }
             catch { /* a prefab we cannot read is simply not audited */ }
         }
@@ -158,6 +410,21 @@ class TscnExporter
     /// <summary>Identity of a Unity mesh asset, as stamped into prefab GLB extras.</summary>
     static string MeshIdentity(string assetFileName, long pathId)
         => (assetFileName ?? "") + "#" + pathId.ToString(CultureInfo.InvariantCulture);
+
+    /// <summary>
+    /// True when the prefab GLB's stamped mesh pathIDs exactly equal the node's subtree mesh
+    /// set. An empty subtree accepts an empty-stamp GLB (meshless containers over meshless
+    /// prefab roots); anything else demands a full match, so a GLB carrying part of the
+    /// subtree's geometry (item prefabs behind interactive machines, mid-prefab children)
+    /// never replaces the node.
+    /// </summary>
+    static bool CoversSubtree(Dictionary<string, PrefabMeshInfo> prefabMeshNames, string stem, HashSet<long> subtreeSet)
+    {
+        if (stem == null) return false;
+        if (!prefabMeshNames.TryGetValue(stem, out var info)) return false;
+        var glbSet = new HashSet<long>(info.AllPathIds);
+        return glbSet.SetEquals(subtreeSet ?? new HashSet<long>());
+    }
 
     public static TscnResult Export(AssetsManager am, SerializedFile sceneFile, string outPath,
         string prefabsDir, string projectRoot, string mapName,
@@ -176,9 +443,18 @@ class TscnExporter
             var mcByGo = new Dictionary<long, AssetStudio.MeshCollider>();
             var matsByGo = new Dictionary<long, PPtr<ASMaterial>[]>();
             var smrByGo = new Dictionary<long, SkinnedMeshRenderer>();
+            // GO -> raw MeshFilter mesh PPtr (scene file only). The static-batch blob
+            // material assembly below needs to know WHICH renderers share a "Combined Mesh"
+            // blob, via this pointer, because a blob's submesh owners each reference the
+            // same mesh pathID and carry only their own materials.
+            var meshPtrByGo = new Dictionary<long, PPtr<AssetStudio.Mesh>>();
             // MeshRenderer is needed for m_StaticBatchInfo, which is the only record of which
             // submeshes of a shared "Combined Mesh" this renderer actually owns.
             var mrByGo = new Dictionary<long, MeshRenderer>();
+            // Every MonoBehaviour on a scene GameObject, for container emission. As with the
+            // indexes above, SCENE FILE ONLY: pathIDs are file-scoped and a bare-pathID key
+            // across bundles lets a sibling file silently substitute unrelated components.
+            var mbByGo = new Dictionary<long, List<MonoBehaviour>>();
 
             // Index the SCENE FILE ONLY. pathIDs are file-scoped, so keying by bare
             // m_PathID across every loaded bundle lets a sibling file silently overwrite a
@@ -199,6 +475,7 @@ class TscnExporter
                             break;
                         case MeshFilter mf when mf.m_GameObject.TryGet<GameObject>(out var g1):
                             mfByGo[g1.m_PathID] = mf;
+                            meshPtrByGo[g1.m_PathID] = mf.m_Mesh;
                             break;
                         case AssetStudio.MeshCollider mc when mc.m_GameObject.TryGet<GameObject>(out var g0):
                             mcByGo[g0.m_PathID] = mc;
@@ -213,8 +490,14 @@ class TscnExporter
                             mrByGo[g3.m_PathID] = mr;
                             if (mr.m_Materials != null) matsByGo[g3.m_PathID] = mr.m_Materials;
                             break;
+                        case MonoBehaviour mb when mb.m_GameObject.TryGet<GameObject>(out var g4):
+                            if (!mbByGo.TryGetValue(g4.m_PathID, out var mbList))
+                                mbByGo[g4.m_PathID] = mbList = new List<MonoBehaviour>();
+                            mbList.Add(mb);
+                            break;
                     }
             }
+            Console.WriteLine($"[mono] sceneFile={sceneFile.fileName} objs={sceneFile.Objects.Count}; mbByGo GOs={mbByGo.Count} components={mbByGo.Values.Sum(l => l.Count)}");
 
             // --------------------------------------------- prefab GLBs on disk
             var prefabGlb = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -230,6 +513,25 @@ class TscnExporter
             // Exact index: Unity mesh asset identity -> prefab GLB that contains it. This is the
             // authoritative match. The name index is only a labelled fallback.
             var prefabByMeshId = new Dictionary<string, string>(StringComparer.Ordinal);
+            // Content-address index: mesh pathID -> prefab stem. Unity mesh path IDs are
+            // content hashes that survive across bundle copies - the prefab GLBs carry the
+            // INSTALLED GAME's CAB names, while an editor build of the same scene resolves the
+            // same meshes under that platform build's CAB names - so the file-qualified
+            // prefabByMeshId above never fires on a cross-copies comparison (0 of 887 matches
+            // on mainmap, 2026-10-02). The pathID alone disambiguates, with two guards: small
+            // sequential pathIDs are file-local and COLLIDE across files, so only
+            // content-hash-sized ids are indexed here; and a pathID match is only accepted
+            // when the GameObject's stripped name equals the prefab stem, because a node can
+            // sit INSIDE a prefab and merely use one of its meshes (a mid-prefab child must
+            // not be swapped for that prefab's whole GLB - it would import the prefab root's
+            // placement on top of its own and drop its subtree).
+            var prefabByMeshPid = new Dictionary<long, string>();
+            foreach (var kv in prefabMeshNames)
+                foreach (var pid in kv.Value.AllPathIds)
+                    if (pid != 0 && Math.Abs(pid) >= 1L << 40)
+                    {
+                        if (!prefabByMeshPid.ContainsKey(pid)) prefabByMeshPid[pid] = kv.Key;
+                    }
             foreach (var kv in prefabMeshNames)
                 if (!string.IsNullOrEmpty(kv.Value.File))
                 {
@@ -261,9 +563,74 @@ class TscnExporter
                 return result;
             }
 
+            // ----------------------------------- subtree mesh census (instance guard)
+            // A scene node may be named like a prefab while carrying content that prefab does
+            // not own - the game's INTERACTIVE machines (Blender, Bathtub_UpgradeA) assemble
+            // several meshes under a name that collides with the item prefab, and prefab-
+            // instance roots may be RENAMED so their GO name does not equal the asset name
+            // (Shoplight instances whose housing mesh is Shoplight_2's). Swapping such a node
+            // for a name/pointer-matched prefab GLB drops its subtree or draws the wrong
+            // variant. Guard: compute, per scene transform, the set of distinct mesh pathIDs
+            // this subtree actually renders (the same resolution the walk below uses:
+            // collider-recovered originals for baked renderers, built-in primitives included;
+            // baked "Combined Mesh" blobs with no collider excluded, because those are other
+            // renderers' geometry), and only commit a prefab instance when a candidate GLB's
+            // stamped mesh set EQUALS that subtree set.
+            var censusMeshPidByGo = new Dictionary<long, long>();
+            foreach (var kv in mfByGo)
+            {
+                if (!kv.Value.m_Mesh.TryGet<AssetStudio.Mesh>(out var cm) || cm == null || cm.m_VertexCount == 0)
+                    continue;
+                long pid = cm.m_PathID;
+                if (cm.m_Name != null && cm.m_Name.StartsWith("Combined Mesh"))
+                {
+                    // baked blob: the walk prefers the MeshCollider's original mesh
+                    if (mcByGo.TryGetValue(kv.Key, out var mcx) &&
+                        mcx.m_Mesh.TryGet<AssetStudio.Mesh>(out var om) && om != null && om.m_VertexCount > 0)
+                        pid = om.m_PathID;
+                    else
+                        pid = 0;   // baked with no recovery: excluded from the set
+                }
+                if (pid != 0) censusMeshPidByGo[kv.Key] = pid;
+            }
+            foreach (var kv in smrByGo)
+                if (kv.Value.m_Mesh.TryGet<AssetStudio.Mesh>(out var sm) && sm != null && sm.m_VertexCount > 0)
+                    censusMeshPidByGo[kv.Key] = sm.m_PathID;
+
+            var subtreePidByTr = new Dictionary<long, HashSet<long>>();
+            var censusStack = new Stack<(Transform t, int state)>();
+            foreach (var r in roots)
+            {
+                censusStack.Push((r, 0));
+                while (censusStack.Count > 0)
+                {
+                    var (t, state) = censusStack.Pop();
+                    if (state == 0)
+                    {
+                        censusStack.Push((t, 1));
+                        if (t.m_Children != null)
+                            for (int ci = t.m_Children.Length - 1; ci >= 0; ci--)
+                                if (t.m_Children[ci].TryGet<Transform>(out var ch))
+                                    censusStack.Push((ch, 0));
+                    }
+                    else
+                    {
+                        var set = new HashSet<long>();
+                        if (censusMeshPidByGo.TryGetValue(t.m_GameObject.m_PathID, out var pidv))
+                            set.Add(pidv);
+                        if (t.m_Children != null)
+                            foreach (var c in t.m_Children)
+                                if (c.TryGet<Transform>(out var ch) &&
+                                    subtreePidByTr.TryGetValue(ch.m_PathID, out var chSet))
+                                    set.UnionWith(chSet);
+                        subtreePidByTr[t.m_PathID] = set;
+                    }
+                }
+            }
+
             // -------------------------------------------------------- walk
             var nodes = new List<NodeRec>();
-            var extResources = new List<(string id, string resPath)>();
+            var extResources = new List<(string id, string resPath, string type)>();
             var meshOrder = new List<string>();                       // first-use order
             var meshByKey = new Dictionary<string, MeshJob>();
             var nameUsed = new HashSet<string>(StringComparer.Ordinal);
@@ -282,10 +649,10 @@ class TscnExporter
             int bakedDupSuppressed = 0;
             int nextExtId = 1;
 
-            string NewExtId(string resPath)
+            string NewExtId(string resPath, string type = "PackedScene")
             {
                 var id = (nextExtId++).ToString(CultureInfo.InvariantCulture);
-                extResources.Add((id, resPath));
+                extResources.Add((id, resPath, type));
                 return id;
             }
 
@@ -307,6 +674,86 @@ class TscnExporter
                 return name;
             }
 
+            // ---- MonoBehaviour container emission ----
+            // One child node per MonoBehaviour on the GameObject at goPath, running
+            // MonoBehaviourContainer.gd and carrying the full serialized field dict.
+            // Emitted for EVERY exported GameObject, prefab-instance roots included
+            // (their scene-level components are serialized in the scene file, not in
+            // the instanced GLB). GOs inside a prefab instance's subtree are never
+            // visited by this walk, so their components are not covered.
+            var classToGuid = ScriptClassToGuid();
+            var monoCtx = new MonoEmitCtx { Am = am, SceneFile = sceneFile, ClassToGuid = classToGuid };
+            string containerExtId = null;
+            var unresolvedScriptRefs = new HashSet<string>(StringComparer.Ordinal);
+
+            void EmitMonoBehaviours(long goPid, string goPath)
+            {
+                if (!TscnExporter.EmitMonoBehaviours) return;
+                if (!mbByGo.TryGetValue(goPid, out var list)) return;
+                foreach (var mb in list.OrderBy(m => m.m_PathID))
+                {
+                    var ms = ResolveScript(mb);
+                    var className = ms != null && !string.IsNullOrEmpty(ms.m_ClassName)
+                        ? ms.m_ClassName : null;
+                    if (className == null)
+                    {
+                        // No resolvable script: keep the old export's fallback name and say so.
+                        className = "MonoBehaviour";
+                        result.MonoScriptUnresolved++;
+                        var refKey = $"{mb.m_Script?.m_FileID ?? 0}:{mb.m_Script?.m_PathID ?? 0}";
+                        if (unresolvedScriptRefs.Add(refKey) && unresolvedScriptRefs.Count <= 10)
+                            Console.WriteLine($"[tscn] WARN unresolved m_Script PPtr {refKey} " +
+                                              $"(MonoBehaviour pathID {mb.m_PathID}); container falls back to unity_class=\"MonoBehaviour\"");
+                    }
+                    else result.MonoClassResolved++;
+                    var guid = ScriptGuidOf(ms, classToGuid);
+                    if (guid != null) result.MonoGuidResolved++;
+
+                    OrderedDictionary fields = null;
+                    try { fields = mb.ToType(); } catch { /* typed fallback below */ }
+                    if (fields == null)
+                    {
+                        // No serialized typetree for this object: emit the members the typed
+                        // class did parse, so the container still points at the right GameObject.
+                        result.MonoNoFields++;
+                        fields = new OrderedDictionary
+                        {
+                            ["m_GameObject"] = mb.m_GameObject?.m_PathID ?? 0,
+                            ["m_Enabled"] = mb.m_Enabled,
+                            ["m_Script"] = guid ?? (object)(mb.m_Script?.m_PathID ?? 0),
+                            ["m_Name"] = mb.m_Name ?? "",
+                        };
+                    }
+
+                    if (containerExtId == null)
+                        containerExtId = NewExtId(ContainerScriptResPath, "Script");
+
+                    // Name the node after the script class (the old prefab exports did: a
+                    // "MailboxUsable" child under DragonMailboxPrefab). Global dedup set, so a
+                    // class name colliding with an existing child name suffixes instead of
+                    // shadowing it; counted because that shows up as a rename in diffs.
+                    var baseName = SanitizeNodeName(className);
+                    var key = goPath + "\x00" + baseName;
+                    if (nameUsed.Contains(key)) result.MonoNameCollisions++;
+                    var nodeName = DedupName(baseName, goPath);
+
+                    nodes.Add(new NodeRec
+                    {
+                        Name = nodeName,
+                        Parent = goPath,
+                        Kind = "mono",
+                        Props = new List<string>
+                        {
+                            $" script = ExtResource(\"{containerExtId}\")",
+                            $" unity_class = {GdString(className)}",
+                            $" unity_guid = {GdString(guid ?? "")}",
+                            $" fields = {GdDictLiteral(fields, monoCtx)}",
+                        },
+                    });
+                    result.MonoBehaviours++;
+                }
+            }
+
             // Iterative DFS (scene hierarchies can be deep; avoid stack overflow).
             var prefabExtAssigned = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var stack = new Stack<(Transform t, string parentPath)>();
@@ -321,6 +768,9 @@ class TscnExporter
                 var rawName = go?.m_Name;
                 var safeName = DedupName(SanitizeNodeName(rawName), parentPath);
                 var goPid = t.m_GameObject.m_PathID;
+                // Full path of this GameObject's node: children (_mesh, MonoBehaviour
+                // containers, child GOs) hang off it.
+                var goPath = parentPath == "." ? safeName : parentPath + "/" + safeName;
 
                 ComposeBasis(t.m_LocalPosition, t.m_LocalRotation, t.m_LocalScale,
                     out var basis, out var origin, out var bad, safeName, result.Warnings);
@@ -473,19 +923,41 @@ class TscnExporter
                 var key = StripInstanceSuffix(rawName);
 
                 // ---- Which prefab does this GameObject really come from? ----
-                // Preferred: the Unity mesh asset it actually uses, matched by exact identity
-                // (asset file + pathID) against the mesh each prefab GLB was built from.
+                // Preferred: the Unity mesh asset it actually uses, matched by the mesh's
+                // content-addressed pathID (see prefabByMeshPid) AND the stripped GO name
+                // agreeing with the prefab stem, so only true instance roots swap.
                 // Fallback: the old name match, kept but counted separately so the number of
                 // guesses is visible in the log instead of being indistinguishable from the
                 // exact matches.
                 string matchedPrefab = null;
                 string matchKind = null;
-                if (mesh != null && mesh.assetsFile != null)
+                subtreePidByTr.TryGetValue(t.m_PathID, out var subtreeSet);
+
+                // Mesh-identity match by the node's own mesh's content-addressed pathID. This
+                // used to try a FILE-qualified identity (sourceMeshFile + pathID) with NO root
+                // check, which replaced mid-prefab nodes with their prefab's whole GLB when
+                // the pointer resolved through the installed game's bundle copies: Blackout
+                // (a mid-Barn child) became a whole Barn instance duplicating the barn,
+                // Transformer01 became a lone foundation slab losing the Substation, each
+                // StarDoor Mesh1 carried the whole StarDoor GLB - 17 mainmap nodes,
+                // 2026-10-02.
+                //
+                // It also relied on a strict name==stem check, which wrongly REJECTED renamed
+                // instance roots: the scene's Shoplight nodes actually carry Shoplight_2's
+                // mesh, so the name match drew the wrong (very large) variant.
+                //
+                // Final rule (2026-10-02, round 4): a node commits to a prefab instance when
+                // the candidate GLB's stamped mesh set EQUALS the candidate node's subtree
+                // mesh set. A true instance root renders exactly its prefab's meshes (same
+                // content-addressed pathIDs), renamed or not; a mid-prefab node, an interactive
+                // machine with added parts, or a wrong-variant name collision fails equality
+                // and keeps its own mesh nodes - the correct content either way.
+                if (mesh != null && prefabByMeshPid.TryGetValue(mesh.m_PathID, out var pfp))
                 {
-                    var mid = MeshIdentity(Path.GetFileName(mesh.assetsFile.fileName), mesh.m_PathID);
-                    if (prefabByMeshId.TryGetValue(mid, out var pf)) { matchedPrefab = pf; matchKind = "mesh-id"; }
+                    if (CoversSubtree(prefabMeshNames, pfp, subtreeSet)) { matchedPrefab = pfp; matchKind = "mesh-id"; }
                 }
-                if (matchedPrefab == null && key.Length > 0 && prefabGlb.ContainsKey(key))
+                if (matchedPrefab == null && key.Length > 0 && prefabGlb.ContainsKey(key) &&
+                    CoversSubtree(prefabMeshNames, key, subtreeSet))
                 {
                     matchedPrefab = key;
                     matchKind = "name";
@@ -496,13 +968,15 @@ class TscnExporter
                 Array.Copy(basis, rec.B, 9);
                 Array.Copy(origin, rec.O, 3);
 
-                // Baked geometry without a collider fallback is authored in the batch root's
-                // space, so the node must carry identity or the transform is applied twice.
+                // NB: the blob emitter's own node keeps its AUTHORED TRS. It used to be forced
+                // to identity here ("the transform is applied twice"), which was true only
+                // while the <name>_mesh child inherited it; that child is now top_level
+                // (Godot ignores the parent chain for it), so clearing the container served
+                // nothing - and actively corrupted DESCENDANTS: the pawnshop's LED node sits
+                // at (0.41, 0, -2.06) under SlotMachineBig in Unity, and clearing it shifted
+                // every LED child of that node by that offset in Godot.
                 if (bakedNoCollider)
                 {
-                    Array.Clear(rec.B, 0, 9);
-                    rec.B[0] = rec.B[4] = rec.B[8] = 1f;
-                    Array.Clear(rec.O, 0, 3);
                     result.BakedIdentity++;
                     result.BakedDuplicatesSuppressed = bakedDupSuppressed;
                 }
@@ -524,7 +998,7 @@ class TscnExporter
                 // object's own were of this form - BarStool x17, Shoplight x7, CardTable x4,
                 // ConcreteFoundation x2, CashRegister, fogMesh, Kobold/Quad.
                 bool drawnBySharedBlob = isBakedMesh && mesh == null;
-                if (isPrefab && !drawnBySharedBlob && !(isBakedMesh && mesh != null && !bakedNoCollider))
+                if (isPrefab && !drawnBySharedBlob && !bakedNoCollider && !(isBakedMesh && mesh != null))
                 {
                     if (audit != null)
                     {
@@ -548,6 +1022,10 @@ class TscnExporter
                     }
                     rec.ExtId = id;
                     result.PrefabInstances++;
+                    // The instance root's OWN components are scene-file data (Unity
+                    // serializes prefab-instance modifications in the scene), so they get
+                    // containers too - only the instanced subtree below is off-limits.
+                    EmitMonoBehaviours(goPid, goPath);
                     continue;
                 }
 
@@ -557,9 +1035,27 @@ class TscnExporter
                 if (mesh != null)
                 {
                     // Direct mesh: export once (dedup by mesh object + material set).
+                    //
+                    // A static-batched blob is shared by many renderers, and until now the
+                    // material set came from whichever renderer happened to first claim
+                    // emission - so a 200-submesh blob ("LED (root: scene) 96", mainmap) got
+                    // 199 white `submesh_N` placeholders because only one renderer's single
+                    // material reached the GLB. m_StaticBatchInfo on each renderer records
+                    // exactly which submesh range it owns, so assemble the whole
+                    // submesh -> material map from ALL renderers that share the blob.
                     PPtr<ASMaterial>[] mats = null;
-                    matsByGo.TryGetValue(goPid, out mats);
+                    if (bakedNoCollider)
+                        mats = ComposeBlobMaterials(mesh, mrByGo, matsByGo, meshPtrByGo);
+                    if (mats == null)
+                        matsByGo.TryGetValue(goPid, out mats);
                     var mk = CacheKey(mesh, mats);
+                    // Blob slot coverage is reported once per EXPORTED JOB, not per node visit
+                    // (a blob shared by 235 renderers must not multiply the tally).
+                    if (bakedNoCollider && !meshByKey.ContainsKey(mk) && mats != null)
+                    {
+                        result.BlobMaterialSlots += mats.Count(m => m != null && m.m_PathID != 0);
+                        result.BlobMaterialSlotCount += mats.Length;
+                    }
                     if (!meshByKey.TryGetValue(mk, out var job))
                     {
                         MaterialBuilder[] builtMats = null;
@@ -603,24 +1099,51 @@ class TscnExporter
                     result.MeshNodes++;
 
                     // Synthetic <name>_mesh child, emitted right after the parent node.
-                    var nodePath = parentPath == "." ? safeName : parentPath + "/" + safeName;
-                    nodes.Add(new NodeRec
+                    var nodePath = goPath;
+                    var meshChild = new NodeRec
                     {
                         Name = safeName + "_mesh",
                         Parent = nodePath,
                         Kind = "meshinstance",
-                        ExtId = rec.ExtId
-                    });
+                        ExtId = rec.ExtId,
+                        // A static-batched blob is authored in the batch root's WORLD space, so
+                        // its transform is identity - but identity relative to a transformed
+                        // ancestor is not world identity, and these nodes hang off whichever
+                        // renderer happened to emit the blob (e.g. CityRegion/Shops/Pawnshop/
+                        // SlotMachineBig/LED), which put the geometry inside the slot machine.
+                        // top_level makes Godot ignore the parent chain, which is what identity
+                        // was already trying to express.
+                        TopLevel = bakedNoCollider,
+                    };
+                    // NodeRec's float arrays default to ZERO, and an all-zero BASIS collapses
+                    // the instanced GLB to a point - nothing renders. The child must carry
+                    // IDENTITY (inherit the parent transform, geometry at the GLB's local
+                    // origin). This was shipped emitting the raw zero arrays: 2249 mainmap and
+                    // 2624 construct mesh children went out as Transform3D(0,...,0), which is
+                    // exactly the "objects are not being rendered" symptom, and why the
+                    // hand-fixed construct master has a transform on every one of those
+                    // children (the editor replaced the zero basis when a rotation was set).
+                    meshChild.B[0] = meshChild.B[4] = meshChild.B[8] = 1f;
+                    if (BspBrushChildFlip && IsBspEntity(rawName))
+                    {
+                        Array.Copy(s_flip180Basis, meshChild.B, 9);
+                        Array.Copy(s_flip180Origin, meshChild.O, 3);
+                        BspBrushChildFlips++;
+                    }
+                    nodes.Add(meshChild);
                 }
                 else
                 {
                     result.Containers++;
                 }
 
+                // MonoBehaviour containers come after the _mesh child, before child GOs.
+                EmitMonoBehaviours(goPid, goPath);
+
                 // Push children (reversed so the first child is processed first).
                 if (t.m_Children != null)
                 {
-                    var childPath = parentPath == "." ? safeName : parentPath + "/" + safeName;
+                    var childPath = goPath;
                     for (int ci = t.m_Children.Length - 1; ci >= 0; ci--)
                     {
                         if (t.m_Children[ci].TryGet<Transform>(out var child))
@@ -682,6 +1205,17 @@ class TscnExporter
                 .Take(40)
                 .Select(kv => (kv.Key, kv.Value))
                 .ToList();
+            // The console tally is top-40 and hides long tails (e.g. 248 single-occurrence
+            // unresolvable MeshFilters once sorted below the UI noise). Dump EVERYTHING when
+            // --prefab-audit is on, beside the .tscn.
+            try
+            {
+                var tallyPath = Path.ChangeExtension(outPath, ".nomesh.txt");
+                using (var tw = new StreamWriter(tallyPath))
+                    foreach (var kv in noMeshTally.OrderByDescending(kv => kv.Value))
+                        tw.WriteLine($"{kv.Value}\t{kv.Key}");
+            }
+            catch { /* diagnostics, not worth failing the export over */ }
             result.RecoveredDistinctMeshes = recoveredMeshes.Count;
             result.MeshesExported = exported;
             result.MeshesFailed = meshOrder.Count - exported;
@@ -700,8 +1234,8 @@ class TscnExporter
             using (var w = new StreamWriter(outPath))
             {
                 w.WriteLine($"[gd_scene load_steps={liveExt.Count + 1} format=3]");
-                foreach (var (id, res) in liveExt)
-                    w.WriteLine($"[ext_resource type=\"PackedScene\" path=\"{res}\" id=\"{id}\"]");
+                foreach (var (id, res, rtype) in liveExt)
+                    w.WriteLine($"[ext_resource type=\"{rtype}\" path=\"{res}\" id=\"{id}\"]");
                 w.WriteLine();
                 w.WriteLine($"[node name=\"{SanitizeNodeName(mapName)}\" type=\"Node3D\"]");
                 w.WriteLine();
@@ -717,10 +1251,17 @@ class TscnExporter
                             break;
                         case "mesh":
                             w.WriteLine($"[node name=\"{n.Name}\" type=\"Node3D\" parent=\"{n.Parent}\"]");
+                            if (n.TopLevel) w.WriteLine("top_level = true");
                             w.WriteLine(TransformLine(n));
                             break;
                         case "meshinstance":
                             w.WriteLine($"[node name=\"{n.Name}\" parent=\"{n.Parent}\" instance=ExtResource(\"{n.ExtId}\")]");
+                            if (n.TopLevel) w.WriteLine("top_level = true");
+                            w.WriteLine(TransformLine(n));
+                            break;
+                        case "mono":
+                            w.WriteLine($"[node name=\"{n.Name}\" type=\"Node3D\" parent=\"{n.Parent}\"]");
+                            foreach (var p in n.Props) w.WriteLine(p);
                             w.WriteLine();
                             break;
                         default:
@@ -748,10 +1289,27 @@ class TscnExporter
         return $"transform = Transform3D({F(b[0])}, {F(b[1])}, {F(b[2])}, {F(b[3])}, {F(b[4])}, {F(b[5])}, {F(b[6])}, {F(b[7])}, {F(b[8])}, {F(o[0])}, {F(o[1])}, {F(o[2])})";
     }
 
-    // Unity local TRS -> Godot basis (3 row vectors) + origin, with hardening.
-    // Uses Godot's exact quaternion-to-matrix formula from basis.cpp:set_quaternion()
-    // to avoid System.Numerics convention mismatches.
-    // Match port_agent convention: Z-flip (position: x,y,-z; basis: mirror X/Y, negate Z).
+    // Unity local TRS -> Godot basis (9 floats, ROW-major) + origin, with hardening.
+    //
+    // Convention: CoordinateConverter is the Z-flip MIRROR F = diag(1,1,-1) (see its header
+    // for the ground-truth evidence). The Godot node must map converted locals the way the
+    // Unity node maps Unity locals: with M' = F * R * F and scale S = diag(sx,sy,sz), the
+    // local basis is M' * S (F commutes with the diagonal S, and F*T*F folds into the origin).
+    //
+    // Serialization: Godot 4.3+ parses the .tscn 9 floats as the basis matrix ROW-major
+    // (probed on the project's own 4.7.2 binary: Transform3D(1,2,3, 4,5,6, 7,8,10, ...)
+    // parses to basis.x = (1,4,7) = column 0, i.e. row 0 = the first three floats). So we
+    // must write basis[r*3+c] = M'(r,c) * s_c.
+    //
+    // HISTORY (do not reintroduce): the writer below used to emit the SN members
+    // row-for-row (godot.M11, M12, M13, M21, ...), which - because `godot` is the TRANSPOSE
+    // of the math matrix, see below - wrote M'^T. Under the row-major parse every rotation
+    // landed INVERTED: a Unity Rx(-90) Z-up import rendered as Rx(-90) instead of Rx(+90)
+    // (upside-down slab), which is what the 2249 hand-applied Rx(180) children in
+    // manual_fixes/2965073988 were compensating (R'R'^T == Rx(180) for those nodes), and
+    // why the 133 prop_static needed per-object "eyeballed" fixes (Ry(2*theta) for Y turns).
+    // An older comment here claimed Godot reads the 9 floats as COLUMNS (Basis::set taking
+    // axis vectors); that was true of Godot <= 4.2 and is NOT true of 4.3+/4.7/4.8.
     static void ComposeBasis(Vector3 p, Quaternion r, Vector3 s,
         out float[] basis, out float[] origin, out bool bad,
         string nodeName, List<string> warnings)
@@ -772,50 +1330,22 @@ class TscnExporter
             // value means; the clamp only hid that. Genuinely degenerate MESH nodes are
             // reported separately by the caller so they can be surfaced rather than hidden.
 
-            // Unity -> Godot: a MIRROR, not a rotation. CoordinateConverter.ConvertTransform is
-            // F * M * F with F = diag(1,1,-1) (det -1), i.e. a reflection that flips handedness.
-            //
-            // It is NOT a "proper rotation about X", and the project is not converted to Z-up.
-            // Confirmed against the running project: Output2/Main.gd sets the camera to
-            // Transform3D(Basis.IDENTITY, ...) at (-175.060, 18.212, -315.601) while the
-            // runtime dump has that point at (-175.088, 17.824, +315.579) - X and Y match and
-            // Z is negated. An identity basis means no -90 deg X was ever applied, so the
-            // scene stays Y-up. A user-supplied reference FBX of the same scene shows a
-            // uniform -90 deg X on every object, but that is the FBX exporter's own Z-up
-            // convention, not a transform we are missing.
-            //
-            // Verified against ground truth: for every runtime-dump object also present in the
-            // .tscn, the written bytes reproduce F*R*S read as Godot's Transform3D 9-arg
-            // constructor does (COLUMNS) to 5.6e-4; the ROWS reading fails by 1.96 on the one
-            // root that actually rotates. See README section 20.5.
-            //
-            // Basis = F * UnityRotationMatrix * F (Godot column-major basis), scaled per axis.
-            // NOTE: this environment's System.Numerics.Matrix4x4 uses Mono-style 1-based member
-            // names (M11..M44); Mrc here means row r, column c of the math matrix.
+            // `godot` is a System.Numerics.Matrix4x4 (row-vector convention), i.e. the
+            // TRANSPOSE of the column-vector math matrix M' = F*R*F: M'(r,c) = godot.M(c+1, r+1).
+            // Scale multiplies COLUMNS of M' (basis = M' * S).
             var unityRot = ASMatrix.Rotate(new AssetStudio.Quaternion(rx, ry, rz, rw));
             var godot = CoordinateConverter.ConvertTransform(unityRot);
-            
-            // Godot's .tscn Transform3D(xx,xy,xz, yx,yy,yz, zx,zy,zz) constructor calls
-            // Basis::set(x_axis, y_axis, z_axis), i.e. it reads the 9 floats as COLUMNS.
-            // Verified against the runtime dump: the column reading reproduces the game
-            // exactly, the row reading does not (README 20.5). An earlier comment here claimed
-            // ROWS; the code was right anyway, because the storage transpose it relies on
-            // cancels Godot's column read - but do not "fix" the code to match that claim.
-            //
-            // `godot` is a System.Numerics.Matrix4x4, i.e. the TRANSPOSE of the column-vector
-            // math matrix M, so M(r,c) = godot.M1(c+1, r+1). Scale multiplies COLUMNS of M.
-            // Writing columns here transposed every rotation in the scene, which is why the
-            // TSCN path placed objects wrong while the GLB path (which keeps a real matrix)
-            // was correct.
-            basis[0] = godot.M11 * sx;  // rows[0][0] = M(0,0)*sx
-            basis[1] = godot.M12 * sy;  // rows[0][1] = M(0,1)*sy
-            basis[2] = godot.M13 * sz;  // rows[0][2] = M(0,2)*sz
-            basis[3] = godot.M21 * sx;  // rows[1][0] = M(1,0)*sx
-            basis[4] = godot.M22 * sy;  // rows[1][1] = M(1,1)*sy
-            basis[5] = godot.M23 * sz;  // rows[1][2] = M(1,2)*sz
-            basis[6] = godot.M31 * sx;  // rows[2][0] = M(2,0)*sx
-            basis[7] = godot.M32 * sy;  // rows[2][1] = M(2,1)*sy
-            basis[8] = godot.M33 * sz;  // rows[2][2] = M(2,2)*sz
+
+            // ROW-major emission: basis[r*3+c] = M'(r,c) * s_c = godot.M(c+1, r+1) * s_c.
+            basis[0] = godot.M11 * sx;  // M'(0,0)*sx
+            basis[1] = godot.M21 * sy;  // M'(0,1)*sy
+            basis[2] = godot.M31 * sz;  // M'(0,2)*sz
+            basis[3] = godot.M12 * sx;  // M'(1,0)*sx
+            basis[4] = godot.M22 * sy;  // M'(1,1)*sy
+            basis[5] = godot.M32 * sz;  // M'(1,2)*sz
+            basis[6] = godot.M13 * sx;  // M'(2,0)*sx
+            basis[7] = godot.M23 * sy;  // M'(2,1)*sy
+            basis[8] = godot.M33 * sz;  // M'(2,2)*sz
 
             var convertedPos = CoordinateConverter.ConvertPosition(px, py, pz);
             origin = new float[] { convertedPos.X, convertedPos.Y, convertedPos.Z };
@@ -896,6 +1426,65 @@ class TscnExporter
             foreach (var m in mats)
                 sb.Append('|').Append(m.m_FileID).Append(':').Append(m.m_PathID);
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// Assemble the submesh -&gt; material PPtr map of a static-batched blob
+    /// ("Combined Mesh (root: X)") from the renderers that share it.
+    ///
+    /// Unity's static batching gives every renderer two records: its own m_Materials (its
+    /// ORIGINAL per-submesh materials, kept intact by the bake) and m_StaticBatchInfo
+    /// {firstSubMesh, subMeshCount} - the contiguous submesh range it owns inside the
+    /// combined mesh. Those ranges tile the blob's submesh list without overlap, so the
+    /// union of all owners is the whole-blob material map.
+    ///
+    /// A renderer whose m_StaticBatchInfo is null is not part of the batch; it draws the
+    /// whole mesh, so its materials fill any submesh no ranged owner claimed (lowest
+    /// priority). subMeshCount == 0 means Unity gave the renderer no geometry at all.
+    ///
+    /// Unclaimed slots stay null and the GLB writer falls back to its `submesh_N`
+    /// placeholder - same fallback as before, just no longer for ranges Unity DID record.
+    /// </summary>
+    static PPtr<ASMaterial>[] ComposeBlobMaterials(AssetStudio.Mesh blob,
+        Dictionary<long, MeshRenderer> mrByGo,
+        Dictionary<long, PPtr<ASMaterial>[]> matsByGo,
+        Dictionary<long, PPtr<AssetStudio.Mesh>> meshPtrByGo)
+    {
+        int n = blob?.m_SubMeshes?.Length ?? 0;
+        if (n == 0) return null;
+
+        // (goPid, mats) for whole-mesh claims; (goPid, first, count, mats) for ranged ones.
+        var wholeMeshOwners = new List<(long goPid, PPtr<ASMaterial>[] mats)>();
+        var rangedOwners = new List<(long goPid, int first, int count, PPtr<ASMaterial>[] mats)>();
+
+        foreach (var kv in meshPtrByGo)
+        {
+            var p = kv.Value;
+            if (p == null || p.m_FileID != 0 || p.m_PathID != blob.m_PathID) continue;   // blob meshes are same-file
+            if (!matsByGo.TryGetValue(kv.Key, out var mats) || mats == null || mats.Length == 0) continue;
+
+            var sbi = mrByGo.TryGetValue(kv.Key, out var rr) ? rr?.m_StaticBatchInfo : null;
+            if (sbi == null || (sbi.firstSubMesh == 0 && sbi.subMeshCount >= n))
+                wholeMeshOwners.Add((kv.Key, mats));
+            else if (sbi.subMeshCount > 0)
+                rangedOwners.Add((kv.Key, sbi.firstSubMesh, sbi.subMeshCount, mats));
+        }
+
+        if (wholeMeshOwners.Count == 0 && rangedOwners.Count == 0) return null;
+
+        var result = new PPtr<ASMaterial>[n];
+        foreach (var (_, mats) in wholeMeshOwners.OrderBy(w => w.goPid))
+            for (int s = 0; s < n; s++)
+                if (result[s] == null)
+                    result[s] = mats[Math.Min(s, mats.Length - 1)];
+        foreach (var (_, first, count, mats) in rangedOwners.OrderBy(w => w.goPid))
+            for (int j = 0; j < count; j++)
+            {
+                int idx = first + j;
+                if (idx >= n) break;
+                result[idx] = mats[Math.Min(j, mats.Length - 1)];
+            }
+        return result;
     }
 
     /// <summary>

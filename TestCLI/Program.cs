@@ -87,6 +87,22 @@ class Program
 
     static void Main(string[] args)
     {
+        // Robustness contract: no command may abort the process with a raw unhandled exception
+        // (a missing bundle path previously core-dumped). Every command runs inside this guard;
+        // failures exit non-zero with a readable message instead.
+        try
+        {
+            MainBody(args);
+        }
+        catch (Exception e)
+        {
+            Console.WriteLine($"[error] {e.GetType().Name}: {e.Message}");
+            Environment.Exit(1);
+        }
+    }
+
+    static void MainBody(string[] args)
+    {
         if (args.Length < 1)
         {
             Console.WriteLine("Usage: TestCLI <path_to_bundle_or_assets> [--gltf] [--no-recalc-normals] [--z-flip]");
@@ -96,6 +112,10 @@ class Program
             Console.WriteLine("       TestCLI --export-ui <outDir> [--design W H] [--res PREFIX] <bundle...>");
             Console.WriteLine("       TestCLI --audit-anims <bundle>   dump AnimationClip metadata");
             Console.WriteLine("       TestCLI --inspect <path> <meshNameFilter>");
+            Console.WriteLine("       TestCLI --export-shaders <bundleOrDir> [--out DIR]");
+            Console.WriteLine("                  every parsed Shader asset -> decompiled ShaderLab (+ SPIR-V where available)");
+            Console.WriteLine("       TestCLI --convert-shadergraphs <sourceAssetsDir> [--out DIR]");
+            Console.WriteLine("                  Unity .shadergraph -> Godot VisualShader .tres (+ manifest, + report)");
             return;
         }
 
@@ -119,6 +139,49 @@ class Program
             return;
         }
 
+        if (args[0] == "--shader-refs")
+        {
+            // --shader-refs <sourceAssetsDir> [materialName ...]
+            // Diagnostic: builds the .mat -> m_Shader-guid -> .shader/.shadergraph index and
+            // prints resolutions for the named materials (or a sample when none given).
+            var srcDir = args[1];
+            var resolver = new SourceMaterialResolver(srcDir);
+            var names = args.Skip(2).ToList();
+            if (names.Count == 0)
+                names = new[] { "NewRock", "WaterStream", "KoboldBasic", "Bark URP", "mapped" }.ToList();
+            foreach (var name in names)
+            {
+                var r = resolver.TryGetShaderRef(name);
+                Console.WriteLine($"  {name} -> " +
+                    (r == null ? "(no .mat binding)" : $"{r.Kind} '{r.Name}' [{r.SourceRel}]"));
+            }
+            return;
+        }
+
+        if (args[0] == "--export-shaders")
+        {
+            // --export-shaders <bundle|dir> [--out DIR]
+            // Exports every Shader asset in the file/dir as decompiled ShaderLab text (plus
+            // best-effort SPIR-V disassembly for Vulkan-compiled segments) — the readable form
+            // of what each game/mod shader actually does.
+            ShadersCommand(args[1], GetArgValue(args, "--out") ?? "output_shaders");
+            return;
+        }
+
+        if (args[0] == "--convert-shadergraphs")
+        {
+            // --convert-shadergraphs <sourceAssetsDir> [--out DIR]
+            // Unity ShaderGraph graphs -> Godot VisualShader resources (.tres), openable in the
+            // visual shader editor; unsupported nodes fall back to Expression stubs and all
+            // findings land in the manifest.
+            var src = args[1];
+            var outs = GetArgValue(args, "--out") ?? "output_shaders";
+            var results = ShaderGraphExporter.ConvertAll(src, outs);
+            var manifest = Path.Combine(outs, "shadergraph_manifest.json");
+            WriteShaderGraphManifest(manifest, results);
+            return;
+        }
+
         if (args[0] == "--inspect")
         {
             Inspect(args[1], args.Length > 2 ? args[2] : "");
@@ -127,7 +190,10 @@ class Program
 
         if (args[0] == "--inspect-mod")
         {
-            ModInspect.Run(args[1]);
+            // --inspect-mod <bundle> [materialNamePrefix]
+            // The prefix restricts the per-material texture dump, so the output stays small when
+            // a bundle has thousands of materials.
+            ModInspect.Run(args[1], GetArgValue(args, "--mat") ?? "");
             return;
         }
 
@@ -268,6 +334,21 @@ class Program
             // --prefab-audit reports how often the name-matched prefab's mesh is actually the
             // mesh the GameObject carried, instead of silently replacing it.
             TscnExporter.PrefabAudit = args.Any(a => a == "--prefab-audit");
+            // --bsp-brush-180x emits Rx(180) on the synthetic _mesh child of Quake BSP entities,
+            // reproducing the hand-fixed reference scene. OFF by default: the direction could not
+            // be verified, and for worldspawn_7595 the measurement says the export is already
+            // correct without it. See TscnExporter.IsBspEntity for the derivation.
+            TscnExporter.BspBrushChildFlip = args.Any(a => a == "--bsp-brush-180x");
+            // MonoBehaviour containers (MonoBehaviourContainer.gd children carrying the full
+            // serialized field dict) are ON by default - without them an exported map has no
+            // gameplay data at all. --no-mono restores the bare-geometry export (also the
+            // baseline for additive-only diffs). --guid-map overrides the script catalog used
+            // to resolve class names to guids; --container-script overrides the res:// path.
+            TscnExporter.EmitMonoBehaviours = !args.Any(a => a == "--no-mono");
+            var guidMapOverride = GetArgValue(args, "--guid-map");
+            if (guidMapOverride != null) TscnExporter.GuidMapPath = guidMapOverride;
+            var containerScriptOverride = GetArgValue(args, "--container-script");
+            if (containerScriptOverride != null) TscnExporter.ContainerScriptResPath = containerScriptOverride;
             RegisterResourceRoots(gameDir2, sceneBundle);
             TscnExport(sceneBundle, outPath, prefabsDir, projectRoot, mapName, recalc, sourceAssets, gameDir2);
             GltfImageDeduper.PrintStats($"tscn {mapName}");
@@ -304,6 +385,13 @@ class Program
                 ? args[2]
                 : Path.GetDirectoryName(Path.GetFullPath(args[1]));
             PtrProbe.Run(args[1], bd);
+            return;
+        }
+
+        if (args[0] == "--meshfilter-probe")
+        {
+            // --meshfilter-probe <scene_bundle> <game_dir> <GO name>...
+            MeshFilterProbe.Run(args[1], args[2], args.Skip(3).ToArray());
             return;
         }
 
@@ -577,7 +665,20 @@ class Program
         };
         if (!string.IsNullOrEmpty(gameBundlesDir) && Directory.Exists(gameBundlesDir))
         {
-            foreach (var name in gameBundleNames)
+            // Also pick up the name-hashed companion bundles (they never match the *_assets_all
+            // pattern): unitybuiltinshaders carries Unity's built-in extra Shader asset, so
+            // materials referencing built-ins can resolve their shader name.
+            var hashedNames = Directory
+                .EnumerateFiles(gameBundlesDir, "*.bundle")
+                .Where(f =>
+                {
+                    var n = Path.GetFileName(f);
+                    return n.EndsWith("_unitybuiltinshaders.bundle", StringComparison.OrdinalIgnoreCase)
+                        || n.EndsWith("_monoscripts.bundle", StringComparison.OrdinalIgnoreCase);
+                })
+                .Select(f => Path.GetFileName(f))
+                .ToList();
+            foreach (var name in gameBundleNames.Concat(hashedNames).Distinct().ToArray())
             {
                 var bp = Path.Combine(gameBundlesDir, name);
                 if (File.Exists(bp))
@@ -749,6 +850,7 @@ class Program
         // Prefabs whose root GameObject carried the MeshFilter, so the root's axis fix had no
         // child to fold into. These used to export lying on their side (see README section 25).
         Console.WriteLine($"  root-mesh refolded onto a synthetic node: {PrefabExporter.RootGeometryRefolded}");
+        Console.WriteLine($"  skinned renderers with no bind poses, exported rigid: {PrefabExporter.RigidFromUnskinned}");
 
         // Cleanup manifest: flag prefabs needing manual material assignment
         var placeholders = results.Where(r => r.Error == null && r.HasPlaceholderMaterial).ToList();
@@ -882,21 +984,33 @@ class Program
             !string.Equals(Path.GetFullPath(gameBundlesDir), Path.GetFullPath(sceneDir),
                            StringComparison.Ordinal))
             searchDirs.Add(gameBundlesDir);
+        var loadedSiblingPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void LoadAndMergeSibling(string p, string label)
+        {
+            if (!loadedSiblingPaths.Add(Path.GetFullPath(p))) return;
+            LoadBundle(p, label);
+            // Merge into am
+            var cachedSibling = s_bundleCache[Path.GetFullPath(p)];
+            foreach (var f in cachedSibling.assetsFileList)
+                if (!am.assetsFileList.Any(x => x.fileName == f.fileName))
+                    am.assetsFileList.Add(f);
+            // Re-parent onto am so PPtr cross-file lookups see every bundle.
+            am.AdoptFiles(am.assetsFileList);
+        }
         foreach (var s in siblings)
         {
             var p = searchDirs.Select(d => Path.Combine(d, s)).FirstOrDefault(File.Exists);
             if (p != null)
-            {
-                LoadBundle(p, "[tscn] +" + s);
-                // Merge into am
-                var cachedSibling = s_bundleCache[Path.GetFullPath(p)];
-                foreach (var f in cachedSibling.assetsFileList)
-                    if (!am.assetsFileList.Any(x => x.fileName == f.fileName))
-                        am.assetsFileList.Add(f);
-                // Re-parent onto am so PPtr cross-file lookups see every bundle.
-                am.AdoptFiles(am.assetsFileList);
-            }
+                LoadAndMergeSibling(p, "[tscn] +" + s);
         }
+        // MonoScripts live in a name-hashed companion bundle (<hash>_monoscripts.bundle)
+        // the exact-name list above can never name. Without it a MonoBehaviour's m_Script
+        // PPtr does not resolve and every container would fall back to
+        // unity_class="MonoBehaviour". Glob so a game update with a new hash keeps working.
+        foreach (var d in searchDirs)
+            foreach (var p in Directory.Exists(d)
+                     ? Directory.EnumerateFiles(d, "*_monoscripts.bundle") : Enumerable.Empty<string>())
+                LoadAndMergeSibling(p, "[tscn] +" + Path.GetFileName(p));
 
         // The scene hierarchy is the file with the most Transforms among the scene bundle's files.
         var sceneFile = am.assetsFileList.Take(sceneFilesCount)
@@ -921,6 +1035,11 @@ class Program
 
         Console.WriteLine($"\n[tscn] wrote {outPath} ({result.Bytes / 1024}KB)");
         Console.WriteLine($"  nodes: {result.TotalNodes}  (prefab instances: {result.PrefabInstances}, mesh nodes: {result.MeshNodes}, containers: {result.Containers})");
+        Console.WriteLine($"  [mono] {result.MonoBehaviours} MonoBehaviour container(s) " +
+                          $"({(TscnExporter.EmitMonoBehaviours ? "on" : "OFF --no-mono")}): " +
+                          $"{result.MonoClassResolved} real class name(s), {result.MonoGuidResolved} guid(s) from the catalog, " +
+                          $"{result.MonoScriptUnresolved} unresolved script ref(s) fell back to \"MonoBehaviour\", " +
+                          $"{result.MonoNoFields} without a typetree; {result.MonoNameCollisions} name collision(s)");
         Console.WriteLine($"  static-batched recovery: {result.RecoveredFromCollider} objects " +
                           $"({result.RecoveredDistinctMeshes} distinct meshes) via MeshCollider, " +
                           $"{result.BakedPrefabMatched} handled by prefab instance, " +
@@ -931,6 +1050,8 @@ class Program
         Console.WriteLine($"  static-batch submeshes: {result.BatchedBlobs} blob(s) emitted, " +
                           $"{result.BatchedSubmeshOwned} renderer(s) own a submesh already inside one, " +
                           $"{result.BatchedEmptyRenderers} renderer(s) Unity gave no geometry (subMeshCount=0)");
+        if (result.BlobMaterialSlotCount > 0)
+            Console.WriteLine($"  [blob-mats] {result.BlobMaterialSlots}/{result.BlobMaterialSlotCount} baked-blob submesh slot(s) got a material from an owning renderer");
         Console.WriteLine($"  meshes exported: {result.MeshesExported}  (failed: {result.MeshesFailed}, skinned: {result.Skinned})");
         // Same counters the pipeline summary prints, on this code path too. They were only on
         // ExportPipeline, which meant a --tscn run - the one used for every map - showed
@@ -952,6 +1073,9 @@ class Program
         Console.WriteLine($"  [glb-path] {TscnExporter.GlbPathsClaimed} per-mesh GLB path(s) claimed, " +
                           $"{TscnExporter.GlbPathCollisions} collision(s) where a DIFFERENT mesh wanted a " +
                           $"name already taken (those exports used to overwrite each other silently)");
+        Console.WriteLine($"  [bsp-flip] {TscnExporter.BspBrushChildFlips} _mesh child(ren) given Rx(180) " +
+                          $"(--bsp-brush-180x is {(TscnExporter.BspBrushChildFlip ? "ON" : "OFF")}; " +
+                          $"the hand-fixed reference has 2249 of 2383 in the construct map)");
         if (result.NoMeshTally != null && result.NoMeshTally.Count > 0)
         {
             int totalNoMesh = result.NoMeshTally.Sum(x => x.count);
@@ -1082,6 +1206,40 @@ class Program
                     {
                         Console.WriteLine("  normals: none");
                     }
+
+                    // UV0 extents, from Unity's own array.
+                    //
+                    // Needed for the atlas case: the bellcollar mod puts all seven collar name
+                    // tags in ONE 512x1024 texture (PLATES_NEW) and selects between them with a
+                    // per-material V offset, so which tag a collar shows is decided entirely by
+                    // geometry UVs plus that offset. The exported plate quad's V span measured
+                    // 0.4622 - 3.24 tag heights, where showing exactly one tag needs 0.1429, so
+                    // every collar showed a third of the atlas. Whether that span is the
+                    // exporter's doing or the mod's own is decided by comparing this range with
+                    // the GLB's, which is what this prints.
+                    if (m.m_UV0 != null && m.m_UV0.Length >= 2)
+                    {
+                        float u0 = float.MaxValue, u1 = float.MinValue;
+                        float w0 = float.MaxValue, w1 = float.MinValue;
+                        int cnt = 0;
+                        for (int v = 0; v + 1 < m.m_UV0.Length; v += 2)
+                        {
+                            if (float.IsNaN(m.m_UV0[v]) || float.IsInfinity(m.m_UV0[v]) ||
+                                float.IsNaN(m.m_UV0[v + 1]) || float.IsInfinity(m.m_UV0[v + 1])) continue;
+                            if (m.m_UV0[v] < u0) u0 = m.m_UV0[v];
+                            if (m.m_UV0[v] > u1) u1 = m.m_UV0[v];
+                            if (m.m_UV0[v + 1] < w0) w0 = m.m_UV0[v + 1];
+                            if (m.m_UV0[v + 1] > w1) w1 = m.m_UV0[v + 1];
+                            cnt++;
+                        }
+                        if (cnt > 0)
+                            Console.WriteLine($"  uv0: n={cnt} u=[{u0:F4}, {u1:F4}] span={u1 - u0:F4}" +
+                                              $"  v=[{w0:F4}, {w1:F4}] span={w1 - w0:F4}");
+                    }
+                    else
+                    {
+                        Console.WriteLine("  uv0: none");
+                    }
                 }
 
         // Textures, with the owning file and path ID.
@@ -1143,7 +1301,21 @@ class Program
         };
         if (!string.IsNullOrEmpty(gameDir) && Directory.Exists(gameDir))
         {
-            foreach (var name in gameBundleNames)
+            // Exact defaults, plus the name-hashed companion bundles that never match the
+            // *_assets_all pattern: unitybuiltinshaders holds Unity's built-in extra Shader asset
+            // (so materials referencing built-ins resolve their shader NAME), monoscripts the
+            // MonoScripts. Glob so a game update with a new hash keeps working.
+            var hashedNames = Directory
+                .EnumerateFiles(gameDir, "*.bundle")
+                .Where(f =>
+                {
+                    var n = Path.GetFileName(f);
+                    return n.EndsWith("_unitybuiltinshaders.bundle", StringComparison.OrdinalIgnoreCase)
+                        || n.EndsWith("_monoscripts.bundle", StringComparison.OrdinalIgnoreCase);
+                })
+                .Select(f => Path.GetFileName(f))
+                .ToList();
+            foreach (var name in gameBundleNames.Concat(hashedNames).Distinct().ToArray())
             {
                 var bp = Path.Combine(gameDir, name);
                 if (File.Exists(bp))
@@ -1222,6 +1394,41 @@ class Program
             Console.WriteLine($"  source-resolver: {resolver.MaterialCount} materials, {resolver.GuidCount} guids");
         }
 
+        // ---- Step 0: shaders — compiled (from bundles) + shadergraphs (from the source tree)
+        //
+        // The game/mod bundles carry a handful of compiled Shader assets (the game's own
+        // .shader/.shadergraph shaders are usually not serialized into bundles at all), and the
+        // material GLBs only record shader NAMES. Exporting (a) the decompiled ShaderLab of every
+        // parsed Shader and (b) Godot VisualShader conversions of every .shadergraph found under
+        // --source-assets gives the ported project's materials a lookup from material -> real
+        // shader -> readable code / editable graph.
+        var shadersDir = Path.Combine(outRoot, "resources", "shaders");
+        Directory.CreateDirectory(shadersDir);
+        try
+        {
+            var shaderResult = ShaderExporter.Export(am.assetsFileList.SelectMany(f => f.Objects).OfType<Shader>(),
+                shadersDir);
+            Console.WriteLine($"  shaders: {shaderResult.Succeeded}/{shaderResult.Shaders} exported to {shadersDir}" +
+                              (shaderResult.Failed > 0 ? $", {shaderResult.Failed} FAILED" : "") +
+                              (shaderResult.SpirvFiles > 0 ? $", {shaderResult.SpirvFiles} SPIR-V segments" : ""));
+            foreach (var w in shaderResult.Warnings) Console.WriteLine($"    WARN {w}");
+
+            var sgSource = resolver != null ? resolver.Root : null;
+            if (sgSource != null)
+            {
+                var sgResults = ShaderGraphExporter.ConvertAll(sgSource, Path.Combine(shadersDir, "visualshader"));
+                WriteShaderGraphManifest(Path.Combine(shadersDir, "shadergraph_manifest.json"), sgResults);
+                int ok = sgResults.Count(r => r.Error == null);
+                Console.WriteLine($"  shadergraphs: {ok}/{sgResults.Count} converted -> {Path.Combine(shadersDir, "visualshader")}");
+                foreach (var r in sgResults.Where(r => r.Error != null).Take(5))
+                    Console.WriteLine($"    FAIL {r.Name}: {r.Error}");
+            }
+        }
+        catch (Exception e)
+        {
+            Console.WriteLine($"  [shaders] step failed (pipeline continues): {e.Message}");
+        }
+
         // ---- Run Step 1 (prefabs) AND Step 3 (scenes) concurrently; they're independent ----
         Console.WriteLine($"\n--- Running prefabs + scenes in parallel ---");
 
@@ -1273,7 +1480,7 @@ class Program
                 rootFilter: rootFilter, withAnimations: withAnimations, animSourceDir: sourceAssetsDir));
         }
         var sceneNoMesh = new List<(string what, int count)>();
-        var tScenes = Task.Run(() => ExportScenes(bundleDir, scenesDir, outRoot, materialsDir, gameBundleNames, prefabsLookupDir, recalcNormals, resolver, sceneNoMesh, resPrefix));
+        var tScenes = Task.Run(() => ExportScenes(bundleDir, scenesDir, outRoot, materialsDir, gameBundleNames, prefabsLookupDir, recalcNormals, resolver, sceneNoMesh, resPrefix, gameDir));
         long parallelMs = sw.ElapsedMilliseconds;
         Console.WriteLine($"  [timing] prefabs+scenes done in {parallelMs}ms");
         int scenesExported = tScenes.Result;
@@ -1370,7 +1577,7 @@ class Program
 
     static int ExportScenes(string bundleDir, string scenesDir, string outRoot, string materialsDir,
         string[] gameBundleNames, string prefabsDir, bool recalcNormals, SourceMaterialResolver resolver,
-        List<(string what, int count)> noMeshOut = null, string resPrefix = "")
+        List<(string what, int count)> noMeshOut = null, string resPrefix = "", string gameDir = null)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
         if (!Directory.Exists(bundleDir)) return 0;
@@ -1399,19 +1606,47 @@ class Program
                     if (!sceneAm.assetsFileList.Any(x => x.fileName == f.fileName))
                         sceneAm.assetsFileList.Add(f);
 
-                // Load game bundle siblings into cache and merge
+                // Load game bundle siblings into cache and merge.
+                //
+                // A mod's bundle dir does not contain the game's default.* bundles, so the
+                // mod-scene step must also look in --game. Without that fallback the scene
+                // step resolved ONLY same-file PPtrs: on construct, 1116 renderer material
+                // slots (fileID 3, the game materials bundle) and 248 MeshFilter meshes
+                // (fileID 4, the game meshes bundle - the AnimationStation "SaleSign"
+                // meshes, fluid_0, Cube.001...) were unresolved, which is exactly the
+                // all-white baked world and the holes/gaps in it. The base-game export has
+                // sceneDir2 == gameDir, so it loads either way.
                 var sceneDir2 = Path.GetDirectoryName(Path.GetFullPath(sceneBundle));
+                var gameDirReal = !string.IsNullOrEmpty(gameDir) && Directory.Exists(gameDir)
+                    ? Path.GetFullPath(gameDir)
+                    : null;
+                var siblingPaths = new List<string>();
                 foreach (var s in gameBundleNames)
                 {
                     var p = Path.Combine(sceneDir2, s);
-                    if (File.Exists(p))
-                    {
-                        LoadBundle(p, "[scenes] sibling " + s);
-                        var cachedSibling = s_bundleCache[Path.GetFullPath(p)];
-                        foreach (var f in cachedSibling.assetsFileList)
-                            if (!sceneAm.assetsFileList.Any(x => x.fileName == f.fileName))
-                                sceneAm.assetsFileList.Add(f);
-                    }
+                    if (!File.Exists(p) && gameDirReal != null)
+                        p = Path.Combine(gameDirReal, s);
+                    if (File.Exists(p)) siblingPaths.Add(p);
+                }
+                // MonoScripts sit in a name-hashed companion bundle (*_monoscripts.bundle)
+                // the exact-name list never matches; without them MonoBehaviour containers
+                // cannot resolve their script class names. Globbed, not hardcoded, so a game
+                // update that rehashes the name keeps working (same pattern as the load loop
+                // in the main pipeline).
+                foreach (var d in new[] { sceneDir2, gameDirReal })
+                    if (!string.IsNullOrEmpty(d) && Directory.Exists(d))
+                        foreach (var p in Directory.EnumerateFiles(d, "*_monoscripts.bundle"))
+                            if (!siblingPaths.Contains(p, StringComparer.OrdinalIgnoreCase))
+                                siblingPaths.Add(p);
+                var mergedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var p in siblingPaths)
+                {
+                    if (!mergedPaths.Add(Path.GetFullPath(p))) continue;
+                    LoadBundle(p, "[scenes] sibling " + Path.GetFileName(p));
+                    var cachedSibling = s_bundleCache[Path.GetFullPath(p)];
+                    foreach (var f in cachedSibling.assetsFileList)
+                        if (!sceneAm.assetsFileList.Any(x => x.fileName == f.fileName))
+                            sceneAm.assetsFileList.Add(f);
                 }
                 // Re-parent every merged file onto sceneAm so cross-file PPtrs resolve.
                 //
@@ -1443,6 +1678,10 @@ class Program
                     Console.WriteLine($"  [scenes] OK {mapName}: {result.TotalNodes} nodes, " +
                         $"{result.PrefabInstances} prefab instances, {result.MeshNodes} mesh nodes, " +
                         $"{result.Bytes / 1024}KB");
+                    if (TscnExporter.EmitMonoBehaviours && result.MonoBehaviours > 0)
+                        Console.WriteLine($"  [scenes]    [mono] {result.MonoBehaviours} container(s): " +
+                            $"{result.MonoClassResolved} real class name(s), {result.MonoGuidResolved} guid(s), " +
+                            $"{result.MonoScriptUnresolved} unresolved script(s), {result.MonoNoFields} no typetree");
                     scenesExported++;
                 }
             }
@@ -1456,6 +1695,148 @@ class Program
         return scenesExported;
     }
 
+    /// <summary>
+    /// --export-shaders: export every Shader asset in one bundle, or in every bundle under a
+    /// directory, to readable text. Standalone counterpart of the pipeline's shader step.
+    /// </summary>
+    static void ShadersCommand(string path, string outDir)
+    {
+        var targets = new List<string>();
+        if (File.Exists(path)) targets.Add(path);
+        else if (Directory.Exists(path))
+            // Localization bundles can never hold shaders (they carry string tables) and there
+            // are forty of them — loading all of them took minutes for zero hits.
+            targets.AddRange(Directory.EnumerateFiles(path, "*.bundle")
+                .Where(f => !Path.GetFileName(f).StartsWith("localization-", StringComparison.OrdinalIgnoreCase))
+                .ToList());
+        else
+        {
+            Console.WriteLine($"File not found: {path}");
+            Environment.Exit(1);
+        }
+
+        var am = new AssetsManager();
+        int loaded = 0, failed = 0;
+        foreach (var t in targets)
+        {
+            try
+            {
+                am.LoadFiles(t);
+                loaded++;
+            }
+            catch (Exception e)
+            {
+                failed++;
+                Console.WriteLine($"  [load] FAIL {Path.GetFileName(t)}: {e.Message}");
+            }
+        }
+        Console.WriteLine($"  loaded {loaded} bundle(s){(failed > 0 ? $", {failed} failed" : "")}");
+
+        var shaders = am.assetsFileList.SelectMany(f => f.Objects).OfType<Shader>().ToList();
+        if (shaders.Count == 0)
+        {
+            Console.WriteLine("  no Shader assets found");
+            Environment.Exit(0);
+        }
+        var result = ShaderExporter.Export(shaders, outDir);
+        foreach (var w in result.Warnings) Console.WriteLine($"    WARN {w}");
+        Console.WriteLine($"  exported {result.Succeeded}/{result.Shaders} shaders to {outDir}" +
+                          (result.Failed > 0 ? $", {result.Failed} FAILED" : "") +
+                          (result.SpirvFiles > 0 ? $", {result.SpirvFiles} SPIR-V segments" : "") +
+                          (result.RawScript > 0 ? $", {result.RawScript} raw-script fallbacks" : ""));
+        foreach (var entry in result.Entries.Where(e => e.Error != null))
+            Console.WriteLine($"    FAIL {entry.Name}: {entry.Error}");
+        WriteShaderManifest(Path.Combine(outDir, "shaders_manifest.json"), result);
+        Environment.Exit(result.Failed > 0 && result.Succeeded == 0 ? 1 : 0);
+    }
+
+    static void WriteShaderManifest(string path, ShaderExporter.Result result)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
+        using var ms = new MemoryStream();
+        using (var jw = new System.Text.Json.Utf8JsonWriter(ms, new System.Text.Json.JsonWriterOptions { Indented = true }))
+        {
+            jw.WriteStartObject();
+            jw.WriteNumber("shaders", result.Shaders);
+            jw.WriteNumber("exported", result.Succeeded);
+            jw.WriteNumber("failed", result.Failed);
+            jw.WriteNumber("spirv_segments", result.SpirvFiles);
+            jw.WriteStartArray("shaders");
+            foreach (var e in result.Entries)
+            {
+                jw.WriteStartObject();
+                if (e.Error != null)
+                {
+                    jw.WriteString("error", e.Error);
+                }
+                else
+                {
+                    jw.WriteString("name", e.Name);
+                    jw.WriteString("file", e.File);
+                    if (e.Platforms != null)
+                    {
+                        jw.WriteStartArray("platforms");
+                        foreach (var p in e.Platforms) jw.WriteStringValue(p);
+                        jw.WriteEndArray();
+                    }
+                    if (e.SpirvFiles is { Length: > 0 })
+                    {
+                        jw.WriteStartArray("spirv");
+                        foreach (var p in e.SpirvFiles) jw.WriteStringValue(p);
+                        jw.WriteEndArray();
+                    }
+                }
+                jw.WriteEndObject();
+            }
+            jw.WriteEndArray();
+            jw.WriteEndObject();
+        }
+        File.WriteAllBytes(path, ms.ToArray());
+    }
+
+    static void WriteShaderGraphManifest(string path, List<ShaderGraphExporter.GraphResult> results)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path) ?? ".");
+        using var ms = new MemoryStream();
+        using (var jw = new System.Text.Json.Utf8JsonWriter(ms, new System.Text.Json.JsonWriterOptions { Indented = true }))
+        {
+            jw.WriteStartObject();
+            jw.WriteNumber("shadergraphs", results.Count);
+            jw.WriteNumber("converted", results.Count(r => r.Error == null));
+            jw.WriteStartArray("graphs");
+            foreach (var r in results)
+            {
+                jw.WriteStartObject();
+                if (r.Error != null)
+                {
+                    jw.WriteString("name", r.Name);
+                    jw.WriteString("error", r.Error);
+                }
+                else
+                {
+                    jw.WriteString("name", r.Name);
+                    jw.WriteString("source", r.SourceFile);
+                    jw.WriteString("file", r.OutFile);
+                    jw.WriteNumber("nodes", r.NodesConverted);
+                    jw.WriteNumber("stubbed", r.NodesStubbed);
+                    jw.WriteNumber("shared_stage_dups", r.NodesDuplicated);
+                    jw.WriteNumber("wires", r.EdgesConverted);
+                    jw.WriteNumber("blocks_mapped", r.BlocksMapped);
+                    jw.WriteNumber("blocks_unsupported", r.BlocksUnsupported);
+                    if (r.Notes != null)
+                    {
+                        jw.WriteStartArray("notes");
+                        foreach (var note in r.Notes) jw.WriteStringValue(note);
+                        jw.WriteEndArray();
+                    }
+                }
+                jw.WriteEndObject();
+            }
+            jw.WriteEndArray();
+            jw.WriteEndObject();
+        }
+        File.WriteAllBytes(path, ms.ToArray());
+    }
 
     static string Sanitize(string name)
     {
