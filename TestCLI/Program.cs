@@ -298,9 +298,9 @@ class Program
         if (args[0] == "--materialize-prefabs")
         {
             // --materialize-prefabs [--prefabs DIR] [--shared-textures DIR] [--manifest PATH]
-            var prefabsDir = GetArgValue(args, "--prefabs") ?? "/mnt/matrix/Work/kodot-kare/Output/models/prefabs";
-            var sharedTex = GetArgValue(args, "--shared-textures") ?? "/mnt/matrix/Work/kodot-kare/Output/resources/textures";
-            var manifest = GetArgValue(args, "--manifest") ?? "/mnt/matrix/Work/kodot-kare/Output/resources/materials/manifest.json";
+            var prefabsDir = GetArgValue(args, "--prefabs") ?? "/home/rose/Work/kodot-kare/KodotKare/models/prefabs";
+            var sharedTex = GetArgValue(args, "--shared-textures") ?? "/home/rose/Work/kodot-kare/KodotKare/resources/textures";
+            var manifest = GetArgValue(args, "--manifest") ?? "/home/rose/Work/kodot-kare/KodotKare/resources/materials/manifest.json";
             var results = GlbExtractor.ExtractAll(prefabsDir, sharedTex, manifest);
 
             int ok = results.Count(r => r.Errors.Count == 0);
@@ -319,8 +319,8 @@ class Program
             //        [--map NAME] [--source-assets DIR] [--no-recalc-normals]
             var sceneBundle = args[1];
             var outPath = GetArgValue(args, "--out") ?? "output_scene.tscn";
-            var prefabsDir = GetArgValue(args, "--prefabs") ?? "/mnt/matrix/Work/kodot-kare/Output/models/prefabs";
-            var projectRoot = GetArgValue(args, "--project") ?? "/mnt/matrix/Work/kodot-kare/Output";
+            var prefabsDir = GetArgValue(args, "--prefabs") ?? "/home/rose/Work/kodot-kare/KodotKare/models/prefabs";
+            var projectRoot = GetArgValue(args, "--project") ?? "/home/rose/Work/kodot-kare/KodotKare";
             var baseName = Path.GetFileNameWithoutExtension(sceneBundle);
             var mapName = GetArgValue(args, "--map") ?? baseName.Replace("_scenes_all", "");
             var recalc = !args.Any(a => a == "--no-recalc-normals");
@@ -373,7 +373,7 @@ class Program
         {
             // --export-diag <scene_bundle> [--prefabs DIR]
             var pdir2 = GetArgValue(args, "--prefabs")
-                        ?? "/mnt/matrix/Work/kodot-kare/Output/models/prefabs";
+                        ?? "/home/rose/Work/kodot-kare/KodotKare/models/prefabs";
             ExportDiag.Run(args[1], pdir2);
             return;
         }
@@ -461,7 +461,7 @@ class Program
         {
             // --tscn-probe <scene_bundle> [--prefabs <dir>]
             var pb = args[1];
-            var pdir = GetArgValue(args, "--prefabs") ?? "/mnt/matrix/Work/kodot-kare/Output/models/prefabs";
+            var pdir = GetArgValue(args, "--prefabs") ?? "/home/rose/Work/kodot-kare/KodotKare/models/prefabs";
             TscnProbe.Run(pb, pdir);
             return;
         }
@@ -537,7 +537,7 @@ class Program
             //   4. Export scenes → resources/scenes/*.tscn (referencing prefab GLBs)
             //   5. Write manifest → resources/materials/manifest.json
             var bundleDir = args[1];
-            var outRoot = GetArgValue(args, "--out") ?? "/mnt/matrix/Work/kodot-kare/Output";
+            var outRoot = GetArgValue(args, "--out") ?? "/home/rose/Work/kodot-kare/KodotKare";
             var gameDir = GetArgValue(args, "--game");
             var sourceAssets = GetArgValue(args, "--source-assets");
             var recalc = !args.Any(a => a == "--no-recalc-normals");
