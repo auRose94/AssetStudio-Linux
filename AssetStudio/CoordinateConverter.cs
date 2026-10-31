@@ -7,22 +7,38 @@ namespace AssetStudio
     /// <summary>
     /// Unity (LH, Y-up) -> Godot / glTF (RH, Y-up) coordinate conversion.
     ///
-    /// Mirror across the XY plane: F = diag(1, 1, -1), self-inverse (det = -1).
+    /// Z-flip mirror: F = diag(1, 1, -1), det = -1 (a reflection, NOT a rotation).
     ///   position/direction : (x, y, z) -> (x, y, -z)
-    ///   rotation           : q -> (-qx, -qy, qz, qw)   (conjugation F*q*F)
+    ///   rotation           : q -> (-x, -y, z, w)   (conjugation F*q*F; FlipQuat implements this)
     ///   transform matrix   : M -> F * M * F
     ///
-    /// This is the convention validated against port_agent's working pipeline and
-    /// against the game's own data (the game was authored in Godot; its Unity-side
-    /// bind poses satisfy E_stored == F*(T_SMR^-1 * W)^-1*F exactly). Because F is a
-    /// reflection, triangle winding reverses — GltfExporter's flood-fill pass
-    /// re-orients patches outward when recalcNormals is enabled.
+    /// Why the mirror and not a proper rotation (e.g. the 180-deg X rotation
+    /// F = diag(1,-1,-1) that stood here on 2026-10-01): a proper rotation
+    /// conjugation maps Unity's up (+Y) to Godot's DOWN (-Y). The whole world
+    /// would render rotated 180 deg about X - floor above, ceiling below. The
+    /// mirror keeps Y and every exported artefact agrees with it:
+    ///
+    ///   - Ground truth from the game: the Unity runtime dump (scene_dumps/scene/
+    ///     MainMap.full.json) puts the spawn at (-175.088, +17.824, +315.579) and
+    ///     KodotKare/Main.gd - written to "match the live Unity clean-spawn camera
+    ///     for visual parity" - uses (-175.060, +18.212, -315.601). X and Y match,
+    ///     Z is negated. A 180-deg X mapping would put that camera 35 m under the map.
+    ///   - port_agent's working pipeline (tscn_converter.py) is (x, y, -z).
+    ///   - Every GLB exported to date was authored with (x, y, -z) vertices.
+    ///
+    /// Because F is a REFLECTION (det -1), mirroring positions reverses apparent
+    /// triangle winding: GltfExporter.BuildMesh must emit each triangle REVERSED
+    /// ((a, c, b) - measured in README_EXPORT_FIXES 20.4: skinned meshes go from
+    /// 0% to 100% winding-vs-normal agreement). Do not "simplify" F into a proper
+    /// rotation without also re-verifying that winding, the tangent handedness
+    /// negation in GltfExporter, and every already-exported GLB.
     /// </summary>
     public static class CoordinateConverter
     {
         public static readonly SN.Matrix4x4 Flip = new SN.Matrix4x4(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1);
-        // F is its own inverse; kept for API compatibility with older call sites.
-        public static readonly SN.Matrix4x4 FlipInverse = Flip;
+        // F is an involution (F*F = I) and symmetric, so FlipInverse == Flip.
+        // Kept for API compatibility with older call sites.
+        public static readonly SN.Matrix4x4 FlipInverse = SN.Matrix4x4.Transpose(Flip);
 
         public static SN.Vector3 ConvertPosition(float x, float y, float z) => new SN.Vector3(x, y, -z);
         public static SN.Vector3 ConvertDirection(float x, float y, float z) => new SN.Vector3(x, y, -z);

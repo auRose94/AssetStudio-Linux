@@ -142,7 +142,7 @@ class TscnExporter
     //    fields = { full serialized field dict }
     //
     // The fields dict reproduces the shape the old DB-driven exporter wrote (see
-    // Output2/prefabs/DragonMailboxPrefab.tscn): PPtr refs as {"fileID": N} (same-file),
+    // legacy port scenes (now KodotKare/) e.g. KodotKare/prefabs/DragonMailboxPrefab.tscn): PPtr refs as {"fileID": N} (same-file),
     // script refs as GUID strings, nested dicts/lists as Godot literals, x/y/z-only
     // dicts as Vector3(...), r/g/b dicts as Color(...). External refs we cannot
     // guid-resolve keep their identity as {"fileID": N, "file": "CAB-..."}.
@@ -152,15 +152,15 @@ class TscnExporter
     public static bool EmitMonoBehaviours = true;
 
     /// <summary>res:// path of the container script, relative to the target Godot project.
-    /// The port keeps it at KoboldKare/Scripts/MonoBehaviourContainer.gd (Output2 tree),
+    /// The port keeps it at KoboldKare/Scripts/MonoBehaviourContainer.gd (KodotKare tree),
     /// the same path every old prefab .tscn references.</summary>
     public static string ContainerScriptResPath = "res://KoboldKare/Scripts/MonoBehaviourContainer.gd";
 
-    /// <summary>Prebuilt catalog guid -> {class, path, kind} (Output2/asset_catalog/
+    /// <summary>Prebuilt catalog guid -> {class, path, kind} (KodotKare/asset_catalog/
     /// guid_assets.json). Bundles do not carry .cs meta guids, so script guids are
     /// recovered by REVERSE lookup on the MonoScript's class name (kind == "cs" rows;
     /// only one duplicated script class name exists in the catalog: RichTextHelper).</summary>
-    public static string GuidMapPath = "/home/rose/Work/kodot-kare/Output2/asset_catalog/guid_assets.json";
+    public static string GuidMapPath = "/home/rose/Work/kodot-kare/KodotKare/asset_catalog/guid_assets.json";
 
     static Dictionary<string, string> s_guidByScriptClass;
     static bool s_guidMapAttempted;
