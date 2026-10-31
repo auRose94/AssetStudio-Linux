@@ -1040,6 +1040,9 @@ class Program
                           $"{result.MonoClassResolved} real class name(s), {result.MonoGuidResolved} guid(s) from the catalog, " +
                           $"{result.MonoScriptUnresolved} unresolved script ref(s) fell back to \"MonoBehaviour\", " +
                           $"{result.MonoNoFields} without a typetree; {result.MonoNameCollisions} name collision(s)");
+        if (TscnExporter.EmitMonoBehaviours && result.MonoPrefabEmit > 0)
+            Console.WriteLine($"  [mono] {result.MonoPrefabEmit} prefab-internal container(s): " +
+                $"{result.MonoPrefabClassResolved} real class name(s), {result.MonoPrefabScriptUnresolved} unresolved");
         Console.WriteLine($"  static-batched recovery: {result.RecoveredFromCollider} objects " +
                           $"({result.RecoveredDistinctMeshes} distinct meshes) via MeshCollider, " +
                           $"{result.BakedPrefabMatched} handled by prefab instance, " +

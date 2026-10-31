@@ -79,6 +79,10 @@ class TscnExporter
         public int MonoScriptUnresolved;       // m_Script PPtr did not resolve -> "MonoBehaviour" fallback
         public int MonoNoFields;               // typetree missing -> minimal typed-fields dict
         public int MonoNameCollisions;         // container name collided with an existing node name
+        // ---- prefab-internal MonoBehaviour container emission (children of a prefab instance) ----
+        public int MonoPrefabEmit;             // prefab-subtree container nodes emitted
+        public int MonoPrefabClassResolved;    // prefab-subtree container with a real script class name
+        public int MonoPrefabScriptUnresolved; // prefab-subtree container whose m_Script did not resolve
         public long Bytes;
         public string Error = null;
         public List<string> Warnings = new List<string>();
@@ -205,8 +209,31 @@ class TscnExporter
     }
 
     static string GdString(string s)
-        => "\"" + (s ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"")
-                          .Replace("\n", "\\n").Replace("\r", "\\r").Replace("\t", "\\t") + "\"";
+    {
+        var sb = new System.Text.StringBuilder("\"");
+        foreach (var c in s ?? "")
+        {
+            switch (c)
+            {
+                case '\\': sb.Append("\\\\"); break;
+                case '"': sb.Append("\\\""); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\t': sb.Append("\\t"); break;
+                default:
+                    // Raw control bytes (0x00-0x1f, 0x7f) make the .tscn unparseable — they
+                    // have come through ManagedReference type records that were read as raw
+                    // memory (Penetrable.listeners RefIds, mod 2964696240, 2026-10-31). Emit
+                    // them as \uXXXX so the file always parses; the value is already garbage
+                    // upstream, this only keeps the container loadable.
+                    if (c < ' ' || c == 0x7f) sb.Append($"\\u{(int)c:x4}");
+                    else sb.Append(c);
+                    break;
+            }
+        }
+        sb.Append('"');
+        return sb.ToString();
+    }
 
     // %.6g equivalent (the old DB emitter used Python :.6g; keeps files small and
     // matches values like 3.40282e+38 seen in the old prefab exports).
@@ -499,6 +526,93 @@ class TscnExporter
             }
             Console.WriteLine($"[mono] sceneFile={sceneFile.fileName} objs={sceneFile.Objects.Count}; mbByGo GOs={mbByGo.Count} components={mbByGo.Values.Sum(l => l.Count)}");
 
+            // ----------------------------------------- prefab-internal MonoBehaviour index
+            // The scene walk above only indexes components that live on the SCENE FILE's
+            // GameObjects. A prefab-instance root's OWN components are scene data, so they are
+            // in mbByGo. But every GO INSIDE the prefab (its subtree) is serialized in the
+            // prefab bundle, not the scene, so none of their MonoBehaviours are in mbByGo -
+            // and the instance block below `continue`s without visiting the subtree. That is
+            // the ~498 scripts that bind to nothing.
+            //
+            // Build a second index here: for every prefab root Transform (m_Father pathID 0)
+            // in the non-scene bundles, walk its subtree and record, per GO, the MonoBehaviours
+            // on it, keyed by the node path those components should hang off inside the
+            // instanced scene (instance root = goPath, descendants = goPath + "/" + relPath).
+            //
+            // Keying by GO m_PathID is safe here because prefab GO pids are content-addressed
+            // hashes unique to the prefab bundle (the same reason the scene index keys by
+            // pid) - a sibling file cannot collide with them the way it could with scene pids.
+            //
+            // A GO can appear under more than one prefab (a shared sub-prefab), so we keep a
+            // list of (rootName, relPath) per GO pid and emit once per matching instance.
+            var prefabRootsByName = new Dictionary<string, List<(Transform root, string rootFile)>>(
+                StringComparer.OrdinalIgnoreCase);
+            var prefabGoToMb = new Dictionary<long, List<MonoBehaviour>>();
+            // For each prefab root name, a map of GO pid -> node path relative to the root
+            // (e.g. "Root/Child/Leaf"), so a component on that GO emits at
+            // instanceGoPath + "/" + relPath.
+            var prefabRelPaths = new Dictionary<string, Dictionary<long, string>>(
+                StringComparer.OrdinalIgnoreCase);
+            foreach (var f in am.assetsFileList)
+            {
+                if (f == sceneFile) continue;
+                var goIdx = new Dictionary<long, GameObject>();
+                var trIdx = new Dictionary<long, Transform>();
+                foreach (var o in f.Objects)
+                {
+                    switch (o)
+                    {
+                        case GameObject go: goIdx[go.m_PathID] = go; break;
+                        case Transform t: trIdx[t.m_PathID] = t; break;
+                    }
+                }
+                foreach (var o in f.Objects)
+                {
+                    if (o is MonoBehaviour mb && mb.m_GameObject.TryGet<GameObject>(out var g))
+                    {
+                        if (!prefabGoToMb.TryGetValue(g.m_PathID, out var list))
+                            prefabGoToMb[g.m_PathID] = list = new List<MonoBehaviour>();
+                        list.Add(mb);
+                    }
+                }
+                // Root Transforms of prefabs: father pathID 0.
+                foreach (var t in trIdx.Values)
+                {
+                    if (t.m_Father.m_PathID != 0) continue;
+                    if (!t.m_GameObject.TryGet<GameObject>(out var rgo)) continue;
+                    var nm = rgo.m_Name;
+                    if (string.IsNullOrEmpty(nm)) continue;
+                    if (!prefabRootsByName.TryGetValue(nm, out var lst))
+                        prefabRootsByName[nm] = lst = new List<(Transform, string)>();
+                    lst.Add((t, f.fileName));
+                    if (!prefabRelPaths.TryGetValue(nm, out var relMap))
+                        prefabRelPaths[nm] = relMap = new Dictionary<long, string>();
+                    // Iterative DFS so deep prefabs do not stack-overflow. The relPath here is
+                    // relative to the INSTANCE NODE, not the prefab root: a GLB's scene root
+                    // BECOMES the instance node when instanced (children land at
+                    // goPath/<child>, there is no goPath/<RootName>/ level), so the root GO
+                    // maps to "" and its components emit at goPath itself.
+                    var relStack = new Stack<(Transform, string)>();
+                    relStack.Push((t, ""));
+                    while (relStack.Count > 0)
+                    {
+                        var (ct, rel) = relStack.Pop();
+                        if (!ct.m_GameObject.TryGet<GameObject>(out var cg)) continue;
+                        relMap[ct.m_GameObject.m_PathID] = rel;
+                        if (ct.m_Children != null)
+                            foreach (var ch in ct.m_Children)
+                                if (ch.TryGet<Transform>(out var c2) &&
+                                    c2.m_GameObject.TryGet<GameObject>(out var cgo))
+                                {
+                                    var childRel = string.IsNullOrEmpty(rel) ? cgo.m_Name : rel + "/" + cgo.m_Name;
+                                    relStack.Push((c2, childRel));
+                                }
+                    }
+                }
+            }
+            Console.WriteLine($"[mono] prefab roots={prefabRootsByName.Count}; prefab-internal GOs with MBs={prefabGoToMb.Count}; " +
+                $"components={prefabGoToMb.Values.Sum(l => l.Count)}");
+
             // --------------------------------------------- prefab GLBs on disk
             var prefabGlb = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (Directory.Exists(prefabsDir))
@@ -751,6 +865,80 @@ class TscnExporter
                         },
                     });
                     result.MonoBehaviours++;
+                }
+            }
+
+            // Emit the components of every GameObject INSIDE the prefab that `rootName`
+            // describes, as MonoBehaviourContainer children hanging off the instance node at
+            // goPath. `relMap` maps each subtree GO pid to its node path relative to the
+            // INSTANCE node — "" for the prefab root itself (the GLB scene root becomes the
+            // instance node), "Child/Leaf" for descendants — so a component on "Child/Leaf"
+            // emits under goPath + "/Child/Leaf". The instance block below `continue`s
+            // before the scene walk can visit these subtrees, so this is the only place
+            // they get emitted. The root's own bundle-side components share goPath with the
+            // scene-side (modified) ones Unity keeps in the .scene; DedupName suffixes the
+            // collision and the count lands in MonoNameCollisions.
+            void EmitPrefabMonoBehaviours(long goPid, string goPath, string rootName, Dictionary<long, string> relMap)
+            {
+                if (!TscnExporter.EmitMonoBehaviours) return;
+                if (relMap == null) return;
+                foreach (var kv in relMap)
+                {
+                    var mbList = prefabGoToMb.TryGetValue(kv.Key, out var l) ? l : null;
+                    if (mbList == null || mbList.Count == 0) continue;
+                    var rel = kv.Value;
+                    var childPath = string.IsNullOrEmpty(rel) ? goPath
+                        : (goPath == "." ? rel : goPath + "/" + rel);
+                    foreach (var mb in mbList.OrderBy(m => m.m_PathID))
+                    {
+                        var ms = ResolveScript(mb);
+                        var className = ms != null && !string.IsNullOrEmpty(ms.m_ClassName)
+                            ? ms.m_ClassName : null;
+                        if (className == null)
+                        {
+                            className = "MonoBehaviour";
+                            result.MonoPrefabScriptUnresolved++;
+                        }
+                        else result.MonoPrefabClassResolved++;
+                        var guid = ScriptGuidOf(ms, classToGuid);
+
+                        OrderedDictionary fields = null;
+                        try { fields = mb.ToType(); } catch { }
+                        if (fields == null)
+                        {
+                            fields = new OrderedDictionary
+                            {
+                                ["m_GameObject"] = mb.m_GameObject?.m_PathID ?? 0,
+                                ["m_Enabled"] = mb.m_Enabled,
+                                ["m_Script"] = guid ?? (object)(mb.m_Script?.m_PathID ?? 0),
+                                ["m_Name"] = mb.m_Name ?? "",
+                            };
+                        }
+
+                        if (containerExtId == null)
+                            containerExtId = NewExtId(ContainerScriptResPath, "Script");
+
+                        var baseName = SanitizeNodeName(className);
+                        var key = childPath + "\x00" + baseName;
+                        if (nameUsed.Contains(key)) result.MonoNameCollisions++;
+                        var nodeName = DedupName(baseName, childPath);
+
+                        nodes.Add(new NodeRec
+                        {
+                            Name = nodeName,
+                            Parent = childPath,
+                            Kind = "mono",
+                            Props = new List<string>
+                            {
+                                $" script = ExtResource(\"{containerExtId}\")",
+                                $" unity_class = {GdString(className)}",
+                                $" unity_guid = {GdString(guid ?? "")}",
+                                $" fields = {GdDictLiteral(fields, monoCtx)}",
+                            },
+                        });
+                        result.MonoPrefabEmit++;
+                        result.MonoBehaviours++;
+                    }
                 }
             }
 
@@ -1026,6 +1214,11 @@ class TscnExporter
                     // serializes prefab-instance modifications in the scene), so they get
                     // containers too - only the instanced subtree below is off-limits.
                     EmitMonoBehaviours(goPid, goPath);
+                    // The instanced subtree's components live in the prefab bundle, not the
+                    // scene. Emit them as MonoBehaviourContainer children under the instance
+                    // node, keyed by the prefab root name (== the GLB stem).
+                    if (prefabRelPaths.TryGetValue(matchedPrefab, out var relMap))
+                        EmitPrefabMonoBehaviours(goPid, goPath, matchedPrefab, relMap);
                     continue;
                 }
 
