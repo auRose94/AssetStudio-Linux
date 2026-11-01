@@ -66,6 +66,8 @@ class TscnExporter
         public int BatchedEmptyRenderers;   // renderers Unity gave subMeshCount == 0 (no geometry)
         public int BatchedSubmeshOwned;     // renderers whose submesh is already inside an emitted blob
         public int BatchedBlobs;            // combined meshes emitted, chosen via m_StaticBatchInfo
+        public int TerrainsEmitted;         // Unity Terrain components turned into heightmap GLBs
+        public int TerrainsFailed;          // Terrain components whose TerrainData could not be decoded
         public int BakedIdentity;           // baked object exported as-is with identity TRS
         public int BakedDuplicatesSuppressed;  // renderers collapsed onto an already-emitted blob
         public int BakedPrefabMatched;      // baked GOs handled by a prefab instance instead
@@ -613,6 +615,44 @@ class TscnExporter
             Console.WriteLine($"[mono] prefab roots={prefabRootsByName.Count}; prefab-internal GOs with MBs={prefabGoToMb.Count}; " +
                 $"components={prefabGoToMb.Values.Sum(l => l.Count)}");
 
+            // --------------------------------------------- Unity Terrain index
+            // Terrains arrive as base AssetStudio.Object (no parser class) with the full
+            // typetree: the component carries m_TerrainData, the data object carries the
+            // heightmap. Maps authored with live Unity Terrain (both Kobold Islands) have
+            // NO mesh for their ground otherwise — the ground does not exist in the export.
+            var terrainCompByGo = new Dictionary<long, OrderedDictionary>();
+            var terrainDataObjByPid = new Dictionary<long, AssetStudio.Object>();
+            var terrainGlbByDataPid = new Dictionary<long, string>();
+            // Terrain components live in the scene file; TerrainData objects frequently
+            // live in a SIBLING file of the same bundle, so scan every loaded file for
+            // the data (components too — same loop, keyed by GO either way).
+            foreach (var f in am.assetsFileList)
+            {
+                foreach (var oi in f.m_Objects)
+                {
+                    if (oi.stripped != 0) continue;
+                    var isTerrain = oi.classID == (int)ClassIDType.Terrain;
+                    var isData = oi.classID == (int)ClassIDType.TerrainData;
+                    if (!isTerrain && !isData) continue;
+                    if (!f.ObjectsDic.TryGetValue(oi.m_PathID, out var obj)) continue;
+                    OrderedDictionary t = null;
+                    try { t = obj.ToType(); } catch { }
+                    if (t == null) continue;
+                    if (isTerrain)
+                    {
+                        var go = t["m_GameObject"] as OrderedDictionary;
+                        if (go == null) continue;
+                        var goPid = Convert.ToInt64(go["m_PathID"] ?? 0L);
+                        if (goPid != 0) terrainCompByGo[goPid] = t;
+                    }
+                    else
+                    {
+                        terrainDataObjByPid[oi.m_PathID] = obj;
+                    }
+                }
+            }
+            Console.WriteLine($"[terrain] components={terrainCompByGo.Count}; terrainData objects={terrainDataObjByPid.Count}");
+
             // --------------------------------------------- prefab GLBs on disk
             var prefabGlb = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (Directory.Exists(prefabsDir))
@@ -865,6 +905,142 @@ class TscnExporter
                         },
                     });
                     result.MonoBehaviours++;
+                }
+            }
+
+            // Build (once per TerrainData) the heightmap grid mesh as a GLB next to the map's
+            // other mesh GLBs and return the absolute path, or null when the data cannot be
+            // decoded. Heights are Unity-normalized u16 (0..65535) scaled by m_Scale.y; the
+            // grid is centered on the Terrain's GameObject, x→+X, row index→+Z (Unity's
+            // heightmap orientation), which GltfExporter's Z-flip then converts like any mesh.
+            string EmitTerrainGlb(long goPid, string goName)
+            {
+                if (!terrainCompByGo.TryGetValue(goPid, out var comp)) return null;
+                var tdPtr = comp["m_TerrainData"] as OrderedDictionary;
+                var tdPid = Convert.ToInt64(tdPtr?["m_PathID"] ?? 0L);
+                if (tdPid == 0) return null;
+                if (!terrainDataObjByPid.TryGetValue(tdPid, out var tdObj)) return null;
+                if (!terrainGlbByDataPid.TryGetValue(tdPid, out var cached))
+                {
+                    cached = WriteTerrainGlb(tdObj, goName);
+                    terrainGlbByDataPid[tdPid] = cached;
+                }
+                return cached;
+            }
+
+            string WriteTerrainGlb(AssetStudio.Object tdObj, string goName)
+            {
+                OrderedDictionary td = null;
+                try { td = tdObj.ToType(); } catch { }
+                var hm = td?["m_Heightmap"] as OrderedDictionary;
+                var res = Convert.ToInt32(hm?["m_Resolution"] ?? 0);
+                var scaleD = hm?["m_Scale"] as OrderedDictionary;
+                if (hm == null || res < 2 || scaleD == null) return null;
+                var rawHeights = hm["m_Heights"] as System.Collections.IEnumerable;
+                if (rawHeights == null) return null;
+                // m_Scale is Unity's heightmapScale: the PER-CELL world size. Total width
+                // = cellX * (res-1); y is already the total height scale.
+                float sx = Convert.ToSingle(scaleD["x"]) * (res - 1);
+                float sy = Convert.ToSingle(scaleD["y"]);
+                float sz = Convert.ToSingle(scaleD["z"]) * (res - 1);
+
+                var heights = new float[res * res];
+                int hi = 0;
+                foreach (var hv in rawHeights)
+                {
+                    if (hi >= heights.Length) break;
+                    heights[hi++] = Convert.ToSingle(hv) / 65535f;
+                }
+                if (hi < heights.Length) return null;
+
+                var verts = new float[res * res * 3];
+                var normals = new float[res * res * 3];
+                var uvs = new float[res * res * 2];
+                for (int gz = 0; gz < res; gz++)
+                {
+                    for (int gx = 0; gx < res; gx++)
+                    {
+                        int vi = gz * res + gx;
+                        verts[vi * 3 + 0] = (gx / (float)(res - 1) - 0.5f) * sx;
+                        verts[vi * 3 + 1] = heights[vi] * sy;
+                        verts[vi * 3 + 2] = (gz / (float)(res - 1) - 0.5f) * sz;
+                        // Smooth grid normal from neighbor height differences.
+                        float hl = heights[gz * res + Math.Max(gx - 1, 0)];
+                        float hr = heights[gz * res + Math.Min(gx + 1, res - 1)];
+                        float hd = heights[Math.Max(gz - 1, 0) * res + gx];
+                        float hu = heights[Math.Min(gz + 1, res - 1) * res + gx];
+                        var n = new SN.Vector3(
+                            (hl - hr) * sy / (2f * sx / (res - 1)),
+                            2f,
+                            (hd - hu) * sy / (2f * sz / (res - 1)));
+                        n = SN.Vector3.Normalize(n);
+                        normals[vi * 3 + 0] = n.X;
+                        normals[vi * 3 + 1] = n.Y;
+                        normals[vi * 3 + 2] = n.Z;
+                        uvs[vi * 2 + 0] = gx / (float)(res - 1);
+                        uvs[vi * 2 + 1] = gz / (float)(res - 1);
+                    }
+                }
+                var tris = new uint[(res - 1) * (res - 1) * 6];
+                int ti = 0;
+                for (int gz = 0; gz < res - 1; gz++)
+                {
+                    for (int gx = 0; gx < res - 1; gx++)
+                    {
+                        uint a = (uint)(gz * res + gx);
+                        uint b = (uint)(gz * res + gx + 1);
+                        uint c = (uint)((gz + 1) * res + gx);
+                        uint d = (uint)((gz + 1) * res + gx + 1);
+                        tris[ti++] = a; tris[ti++] = c; tris[ti++] = b;
+                        tris[ti++] = b; tris[ti++] = c; tris[ti++] = d;
+                    }
+                }
+
+                float mnx = -sx * 0.5f, mxx = sx * 0.5f, mnz = -sz * 0.5f, mxz = sz * 0.5f;
+                var mesh = new AssetStudio.Mesh
+                {
+                    m_Name = $"Terrain_{goName}",
+                    m_VertexCount = res * res,
+                    m_Vertices = verts,
+                    m_Normals = normals,
+                    m_UV0 = uvs,
+                    m_Indices = new List<uint>(tris),
+                    m_SubMeshes = new[] { new SubMesh
+                    {
+                        firstByte = 0,
+                        indexCount = (uint)tris.Length,
+                        topology = GfxPrimitiveType.Triangles,
+                        triangleCount = (uint)(tris.Length / 3),
+                        baseVertex = 0,
+                        firstVertex = 0,
+                        vertexCount = (uint)(res * res),
+                        localAABB = new AABB
+                        {
+                            m_Center = new Vector3(0, sy * 0.5f, 0),
+                            m_Extent = new Vector3(sx * 0.5f, sy * 0.5f, sz * 0.5f),
+                        },
+                    } },
+                };
+
+                var meshMapDir = Path.Combine(projectRoot ?? ".", "models", "maps", mapName);
+                Directory.CreateDirectory(meshMapDir);
+                var glbPath = ClaimGlbPath(meshMapDir, $"{SanitizeFileName(mapName)}_Terrain_{SanitizeFileName(goName)}", mesh);
+                // Single opaque base color: splat-blend layering is a follow-up; a shaped,
+                // walkable landmass beats a hole even untextured.
+                var mat = new SharpGLTF.Materials.MaterialBuilder("terrain_base")
+                    .WithDoubleSide(false)
+                    .WithBaseColor(new SN.Vector4(0.36f, 0.44f, 0.26f, 1f));
+                try
+                {
+                    GltfExporter.ExportToGltf(mesh, glbPath, binary: true,
+                        new[] { mat }, recalcNormals: false);
+                    Console.WriteLine($"[terrain] {goName}: res={res} size=({sx:F0}x{sy:F0}x{sz:F0}) -> {Path.GetFileName(glbPath)}");
+                    return glbPath;
+                }
+                catch (Exception te)
+                {
+                    result.Warnings.Add($"terrain '{goName}': {te.Message}");
+                    return null;
                 }
             }
 
@@ -1220,6 +1396,28 @@ class TscnExporter
                     if (prefabRelPaths.TryGetValue(matchedPrefab, out var relMap))
                         EmitPrefabMonoBehaviours(goPid, goPath, matchedPrefab, relMap);
                     continue;
+                }
+
+                // Live Unity Terrain: the ground exists only as a TerrainData heightmap,
+                // so synthesize a grid mesh from it and instance it here. Without this the
+                // whole island/land sheet is missing from maps authored with real Terrain.
+                if (terrainCompByGo.ContainsKey(goPid))
+                {
+                    var terrainGlb = EmitTerrainGlb(goPid, safeName);
+                    if (terrainGlb != null)
+                    {
+                        rec.Kind = "instance";
+                        if (!prefabExtAssigned.TryGetValue(terrainGlb, out var terrExt))
+                        {
+                            var res = ToResPath(terrainGlb, projectRoot);
+                            terrExt = NewExtId(res);
+                            prefabExtAssigned[terrainGlb] = terrExt;
+                        }
+                        rec.ExtId = terrExt;
+                        result.TerrainsEmitted++;
+                        continue;
+                    }
+                    result.TerrainsFailed++;
                 }
 
                 // Baked geometry that could not be unbaked (no collider on the object) is
