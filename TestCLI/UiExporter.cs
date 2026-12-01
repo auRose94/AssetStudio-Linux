@@ -64,6 +64,7 @@ class UiExporter
         public int TmpFontSize = 14;
         public Color4 TmpColor = new() { R = 1, G = 1, B = 1, A = 1 };
         public int HAlign, VAlign;               // mapped to godot 0..2 (left/center/right, top/center/bottom)
+        public bool IsInactive;                  // GameObject m_IsActive == 0
         public bool IsHLayout, IsVLayout;
         public float Spacing;
         public (float l, float t, float r, float b) Padding;
@@ -228,6 +229,10 @@ class UiExporter
         if (go == null || !visited.Add(go.m_PathID)) return null;
 
         var node = new UINode { Go = go, Name = SanitizeName(go.m_Name) };
+
+        // Authored-inactive GameObjects must not emit visible (Unity keeps them
+        // hidden at scene load — e.g. the menu's LOADING indicator).
+        node.IsInactive = !go.m_IsActive;
 
         foreach (var pptr in go.m_Components ?? Array.Empty<PPtr<Component>>())
         {
@@ -535,6 +540,8 @@ class UiExporter
 
         sb.AppendLine($"[node name=\"{name}\" type=\"{type}\" parent=\"{parentPath}\"]");
         sb.Append(n.AnchorBlock);
+        if (n.IsInactive)
+            sb.AppendLine("visible = false");
 
         if (type == "Button")
         {
@@ -558,13 +565,18 @@ class UiExporter
             if (n.ImgType == 4 && n.FillAmount < 1f) sb.AppendLine($"; unity filled sprite, fillAmount={F3(n.FillAmount)} (not applied)");
         }
 
-        // modulate = image/text color * canvas group alpha
+        // Unity Image/TMP color tints the element ITSELF — Godot self_modulate.
+        // CanvasGroup alpha DOES cascade — Godot modulate. Keeping them apart
+        // matters: writing a backdrop's black as modulate multiplied the whole
+        // subtree (the 18Check's black panel blanked its own labels/buttons).
         float r = n.HasTmp ? n.TmpColor.R : n.ImgColor.R;
         float g = n.HasTmp ? n.TmpColor.G : n.ImgColor.G;
         float b = n.HasTmp ? n.TmpColor.B : n.ImgColor.B;
-        float a = (n.HasTmp ? n.TmpColor.A : n.ImgColor.A) * n.GroupAlpha;
+        float a = (n.HasTmp ? n.TmpColor.A : n.ImgColor.A);
         if (Math.Abs(r - 1f) > 0.002f || Math.Abs(g - 1f) > 0.002f || Math.Abs(b - 1f) > 0.002f || Math.Abs(a - 1f) > 0.002f)
-            sb.AppendLine($"modulate = Color({F3(r)}, {F3(g)}, {F3(b)}, {F3(a)})");
+            sb.AppendLine($"self_modulate = Color({F3(r)}, {F3(g)}, {F3(b)}, {F3(a)})");
+        if (Math.Abs(n.GroupAlpha - 1f) > 0.002f)
+            sb.AppendLine($"modulate = Color(1, 1, 1, {F3(n.GroupAlpha)})");
 
         if (underButton && type != "Button")
             sb.AppendLine("mouse_filter = 2");   // let the Button receive clicks
@@ -795,6 +807,19 @@ class UiExporter
                     canvasObjs.Add(o);
 
         Console.WriteLine($"[ui] canvases found: {canvasObjs.Count}");
+        if (canvasObjs.Count == 0)
+        {
+            // Loader-health probe: what did we actually read?
+            foreach (var f in am.assetsFileList)
+            {
+                int typed = 0, objects = f.Objects?.Count ?? 0;
+                foreach (var o in f.Objects)
+                    if (o.serializedType != null) typed++;
+                Console.WriteLine($"[ui][probe] file={f.fileName} objects={objects} typed={typed}");
+            }
+            if (am.assetsFileList.Count == 0)
+                Console.WriteLine("[ui][probe] NO assets files loaded at all");
+        }
 
         // group by topmost ancestor GO (reference-keyed: avoids cross-file pathID collisions)
         var groups = new Dictionary<GameObject, List<GameObject>>();
