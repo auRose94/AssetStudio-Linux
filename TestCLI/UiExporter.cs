@@ -427,6 +427,25 @@ class UiExporter
         return name;
     }
 
+    // Ancestor GO names from the canvas up to its scene/prefab root. Canvases
+    // that are the same logical object serialized in parallel packed files
+    // share this path; distinct canvases (same name, different parents) don't.
+    static string HierarchyPath(GameObject go)
+    {
+        var parts = new List<string> { go.m_Name };
+        var t = GetTransform(go);
+        int guard = 0;
+        while (t != null && guard++ < 64)
+        {
+            if (!t.m_Father.TryGet(out var ft)) break;
+            if (!ft.m_GameObject.TryGet(out var fgo)) break;
+            parts.Add(fgo.m_Name);
+            t = GetTransform(fgo);
+        }
+        parts.Reverse();
+        return string.Join("/", parts);
+    }
+
     static string Esc(string s)
     {
         if (s == null) return "";
@@ -654,11 +673,23 @@ class UiExporter
             if (!nested) topLevel.Add(cgo);
         }
 
+        // Bundles carry the same logical canvas serialized in several packed
+        // files (scene + its prefab/additive copies), so one group can list the
+        // same canvas ×N. Keep one layer per distinct hierarchy path (first
+        // wins) — the duplicates emitted ×2/×5 copies of every canvas.
+        var seenCanvasPaths = new HashSet<string>(StringComparer.Ordinal);
+        topLevel = topLevel.Where(cgo => seenCanvasPaths.Add(HierarchyPath(cgo))).ToList();
+
         ctx.Canvases += topLevel.Count;
 
         sb.AppendLine($"[node name=\"{rootName}\" type=\"Node\"]");
         sb.AppendLine();
 
+        // NOTE: parent paths must NOT include the root node's own name — Godot
+        // resolves node paths against the root's CHILDREN (SceneExporter output
+        // uses the same convention). With the root name in every path, large
+        // parts of the canvas silently fail to attach ("has vanished" warnings)
+        // and the tree flattens.
         var layerNames = new HashSet<string>();
         foreach (var cgo in topLevel)
         {
@@ -680,7 +711,7 @@ class UiExporter
             foreach (var c in cn.Children) ComputeRects(c, cn.Rect);
 
             cn.AnchorBlock = BuildAnchorBlock(cn);
-            EmitNode(cn, $"{rootName}/{layerName}", em, false);
+            EmitNode(cn, layerName, em, false);
         }
 
         // assemble: header + ext resources + body

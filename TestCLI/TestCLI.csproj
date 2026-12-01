@@ -1,8 +1,38 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
+  <!-- SixLabors flows transitively from AssetStudioUtility under a normal
+       build, but TestCLI uses it directly and a no-dependencies build (the
+       only reliable form while the vendored SharpGLTF source build is broken
+       under SDK 10) does not restore transitive packages. Reference it here. -->
+  <ItemGroup>
+    <PackageReference Include="SixLabors.ImageSharp.Drawing" Version="1.0.0-beta13" />
+    <PackageReference Include="K4os.Compression.LZ4" Version="1.2.16" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\AssetStudio\AssetStudio.csproj" />
     <ProjectReference Include="..\AssetStudioUtility\AssetStudioUtility.csproj" />
+  </ItemGroup>
+
+  <!-- Vendored SharpGLTF multi-target rebuild breaks under dotnet SDK 10 (Toolkit
+       CS0246 cascade), and transitive package references (SixLabors etc.) stopped
+       flowing with it. The last-known-good assemblies from the Oct 31 build sit in
+       this project's output; reference them directly so TestCLI compiles without
+       rebuilding SharpGLTF source. If SharpGLTF source ever changes, remove these
+       and fix the vendored build first. -->
+  <ItemGroup>
+    <Reference Include="SharpGLTF.Core">
+      <HintPath>bin\Release\net8.0\SharpGLTF.Core.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="SharpGLTF.Runtime">
+      <HintPath>bin\Release\net8.0\SharpGLTF.Runtime.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="SharpGLTF.Toolkit">
+      <HintPath>bin\Release\net8.0\SharpGLTF.Toolkit.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
   </ItemGroup>
 
   <PropertyGroup>

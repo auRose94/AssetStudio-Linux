@@ -7,6 +7,11 @@
     <FileVersion>0.16.0.0</FileVersion>
     <Copyright>Copyright © Perfare 2018-2022</Copyright>
     <DebugType>embedded</DebugType>
+    <!-- Skip ref-assembly generation: consumers (TestCLI) build with
+         the no-dependencies flag against the bin output, so a missing
+         obj/ref copy must not break the compile. (Building the SharpGLTF
+         source deps IS broken under dotnet SDK 10 — see TestCLI.csproj.) -->
+    <ProduceReferenceAssembly>false</ProduceReferenceAssembly>
   </PropertyGroup>
 
   <ItemGroup Condition=" '$(TargetFramework)' != 'net472' ">
