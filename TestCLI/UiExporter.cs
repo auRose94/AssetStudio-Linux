@@ -129,6 +129,7 @@ class UiExporter
             case float f: return (int)f;
             case double dd: return (int)dd;
             case short s: return s;
+            case bool b: return b ? 1 : 0;   // typetree bools (e.g. m_IsActive)
             default: return def;
         }
     }
@@ -231,8 +232,10 @@ class UiExporter
         var node = new UINode { Go = go, Name = SanitizeName(go.m_Name) };
 
         // Authored-inactive GameObjects must not emit visible (Unity keeps them
-        // hidden at scene load — e.g. the menu's LOADING indicator).
-        node.IsInactive = !go.m_IsActive;
+        // hidden at scene load — e.g. the menu's LOADING indicator). Read from
+        // the typetree: the raw bundle layout slots an m_Tag field between
+        // m_Name and m_IsActive, so byte-level reads land on the tag.
+        node.IsInactive = I(SafeToType(go), "m_IsActive", 1) == 0;
 
         foreach (var pptr in go.m_Components ?? Array.Empty<PPtr<Component>>())
         {
@@ -454,6 +457,12 @@ class UiExporter
     static string Esc(string s)
     {
         if (s == null) return "";
+        // Strip TMP rich-text markup (<#RRGGBB>, <size=..>, <b>, <color=..>…):
+        // Godot Labels render it literally. Colored spans need RichTextLabel
+        // (documented as future work); stripping beats printing tag garbage.
+        s = System.Text.RegularExpressions.Regex.Replace(
+            s, @"</?(size|color|b|i|u|s|#[0-9A-Fa-f]{3,8})[^>]*/?>", "");
+        s = s.Replace("\r", "");
         var sb = new StringBuilder();
         foreach (var ch in s)
         {
@@ -819,6 +828,24 @@ class UiExporter
             }
             if (am.assetsFileList.Count == 0)
                 Console.WriteLine("[ui][probe] NO assets files loaded at all");
+        }
+        else
+        {
+            // m_IsActive probe: first few canvases' root GOs — raw field vs typetree.
+            int probed = 0;
+            foreach (var co in canvasObjs)
+            {
+                if (probed++ >= 4) break;
+                var f = SafeToType(co);
+                var goRef = PPtrId(f, "m_GameObject");
+                if (goRef == null) continue;
+                var goObj = ResolvePPtr(co.assetsFile, goRef.Value.fileID, goRef.Value.pathID);
+                if (!(goObj is GameObject g)) continue;
+                var dict = SafeToType(g);
+                string keys = dict == null ? "<null dict>" : string.Join(",", dict.Keys.Cast<string>().Take(12));
+                object ttActive = dict != null && dict.Contains("m_IsActive") ? dict["m_IsActive"] : null;
+                Console.WriteLine($"[ui][probe] go='{g.m_Name}' tt.m_IsActive={ttActive?.ToString() ?? "<absent>"} keys=[{keys}]");
+            }
         }
 
         // group by topmost ancestor GO (reference-keyed: avoids cross-file pathID collisions)
