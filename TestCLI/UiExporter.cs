@@ -64,6 +64,9 @@ class UiExporter
         public int TmpFontSize = 14;
         public Color4 TmpColor = new() { R = 1, G = 1, B = 1, A = 1 };
         public int HAlign, VAlign;               // mapped to godot 0..2 (left/center/right, top/center/bottom)
+        public bool ChildControlWidth, ChildControlHeight, ChildForceExpandWidth, ChildForceExpandHeight;
+        public bool RaycastTarget = true;        // Unity Graphic.m_RaycastTarget: blocks UI raycasts
+        public Vector4 SpriteBorder;             // sliced sprite border (l, b, r, t) in px
         public bool IsInactive;                  // GameObject m_IsActive == 0
         public bool IsHLayout, IsVLayout;
         public float Spacing;
@@ -268,14 +271,20 @@ class UiExporter
                         node.ImgColor = Color4Of(f, "m_Color") ?? node.ImgColor;
                         node.ImgType = I(f, "m_Type", 1);
                         node.FillAmount = F(f, "m_FillAmount", 1f);
+                        node.RaycastTarget = I(f, "m_RaycastTarget", 1) == 1;
                         var spId = PPtrId(f, "m_Sprite");
                         if (spId != null)
+                        {
                             node.ImageSprite = ResolvePPtr(mb.assetsFile, spId.Value.fileID, spId.Value.pathID) as Sprite;
+                            if (node.ImageSprite != null)
+                                node.SpriteBorder = node.ImageSprite.m_Border;   // (l, b, r, t)
+                        }
                         break;
 
                     case "RawImage":
                         node.HasRawImage = true;
                         node.ImgColor = Color4Of(f, "m_Color") ?? node.ImgColor;
+                        node.RaycastTarget = I(f, "m_RaycastTarget", 1) == 1;
                         var txId = PPtrId(f, "m_Texture");
                         if (txId != null)
                             node.RawTexture = ResolvePPtr(mb.assetsFile, txId.Value.fileID, txId.Value.pathID) as Texture2D;
@@ -286,6 +295,7 @@ class UiExporter
                         node.TmpText = S(f, "m_text") ?? "";
                         node.TmpFontSize = I(f, "m_fontSize", 14);
                         node.TmpColor = Color4Of(f, "m_color") ?? node.TmpColor;
+                        node.RaycastTarget = I(f, "m_RaycastTarget", 1) == 1;
                         // TMP alignment fields are bit flags (HorizontalAlignmentOptions / VerticalAlignmentOptions)
                         var hAlign = I(f, "m_HorizontalAlignment", 2);   // Left=1 Center=2 Right=4 Justified=8
                         var vAnchor = I(f, "m_VerticalAlignment", 512); // Top=256 Middle=512 Bottom=1024 Baseline=2048
@@ -300,6 +310,10 @@ class UiExporter
                     case "HorizontalLayoutGroup":
                         node.IsHLayout = true;
                         node.Spacing = F(f, "m_Spacing");
+                        node.ChildControlWidth = I(f, "m_ChildControlWidth", 1) == 1;
+                        node.ChildControlHeight = I(f, "m_ChildControlHeight", 1) == 1;
+                        node.ChildForceExpandWidth = I(f, "m_ChildForceExpandWidth", 0) == 1;
+                        node.ChildForceExpandHeight = I(f, "m_ChildForceExpandHeight", 0) == 1;
                         var pad = f != null && f.Contains("m_Padding") ? (OrderedDictionary)f["m_Padding"] : null;
                         node.Padding = (F(pad, "left"), F(pad, "top"), F(pad, "right"), F(pad, "bottom"));
                         node.ChildAlign = I(f, "m_ChildAlignment", 0);
@@ -308,6 +322,10 @@ class UiExporter
                     case "VerticalLayoutGroup":
                         node.IsVLayout = true;
                         node.Spacing = F(f, "m_Spacing");
+                        node.ChildControlWidth = I(f, "m_ChildControlWidth", 1) == 1;
+                        node.ChildControlHeight = I(f, "m_ChildControlHeight", 1) == 1;
+                        node.ChildForceExpandWidth = I(f, "m_ChildForceExpandWidth", 0) == 1;
+                        node.ChildForceExpandHeight = I(f, "m_ChildForceExpandHeight", 0) == 1;
                         var pad2 = f != null && f.Contains("m_Padding") ? (OrderedDictionary)f["m_Padding"] : null;
                         node.Padding = (F(pad2, "left"), F(pad2, "top"), F(pad2, "right"), F(pad2, "bottom"));
                         node.ChildAlign = I(f, "m_ChildAlignment", 0);
@@ -525,7 +543,10 @@ class UiExporter
 
         // node type
         string type;
-        if (n.HasButton) type = "Button";
+        if (n.IsVLayout) type = "VBoxContainer";
+        else if (n.IsHLayout) type = "HBoxContainer";
+        else if (n.HasButton) type = "Button";
+        else if (n.HasImage && n.ImgType == 2) type = "NinePatchRect";   // Unity sliced sprite
         else if (n.HasImage || n.HasRawImage) type = "TextureRect";
         else if (n.HasTmp) type = "Label";
         else type = "Control";
@@ -552,6 +573,31 @@ class UiExporter
         if (n.IsInactive)
             sb.AppendLine("visible = false");
 
+        // Unity LayoutGroup -> real Godot container: alignment + separation from
+        // the serialized layout, so children are laid out at runtime instead of
+        // from stale baked rects.
+        if (type == "VBoxContainer" || type == "HBoxContainer")
+        {
+            int primary = n.IsVLayout ? n.ChildAlign / 3 : n.ChildAlign % 3;
+            var align = primary == 1 ? "ALIGNMENT_CENTER" : primary == 2 ? "ALIGNMENT_END" : "ALIGNMENT_BEGIN";
+            sb.AppendLine($"alignment = BoxContainer.{align}");
+            if (Math.Abs(n.Spacing) > 0.001f)
+                sb.AppendLine($"theme_override_constants/separation = {F2(n.Spacing)}");
+        }
+        // Mouse policy (Unity parity + Godot safety):
+        //   containers PASS (never wall; children receive their own),
+        //   buttons STOP, raycastTarget graphics STOP (Unity parity),
+        //   labels + pure wrapper Controls IGNORE (text must never wall the
+        //   mouse - the dead-look bug), children of buttons IGNORE.
+        int mouseFilter;
+        if (underButton) mouseFilter = 2;
+        else if (type == "Button") mouseFilter = 0;
+        else if (type == "VBoxContainer" || type == "HBoxContainer") mouseFilter = 1;
+        else if (type == "Label") mouseFilter = 2;
+        else if (type == "TextureRect" || type == "NinePatchRect") mouseFilter = n.RaycastTarget ? 0 : 2;
+        else mouseFilter = 2;
+        sb.AppendLine($"mouse_filter = {mouseFilter}");
+
         if (type == "Button")
         {
             sb.AppendLine("flat = true");
@@ -566,11 +612,22 @@ class UiExporter
             sb.AppendLine($"theme_override_font_alignment_vertical = {Math.Clamp(n.VAlign, 0, 2)}");
         }
 
-        if (type == "TextureRect" && texResId != null)
+        if (type == "NinePatchRect" && texResId != null)
+        {
+            sb.AppendLine($"texture = ExtResource(\"{texResId}\")");
+            // Unity sliced sprite borders (l, b, r, t) map straight to Godot's
+            // NinePatchRect patch margins (px of the source texture).
+            sb.AppendLine($"patch_margin_left = {(int)n.SpriteBorder.X}");
+            sb.AppendLine($"patch_margin_bottom = {(int)n.SpriteBorder.Y}");
+            sb.AppendLine($"patch_margin_right = {(int)n.SpriteBorder.Z}");
+            sb.AppendLine($"patch_margin_top = {(int)n.SpriteBorder.W}");
+            if (n.ImgType == 4 && n.FillAmount < 1f) sb.AppendLine($"; unity filled sprite, fillAmount={F3(n.FillAmount)} (not applied)");
+        }
+        else if (type == "TextureRect" && texResId != null)
         {
             sb.AppendLine($"texture = ExtResource(\"{texResId}\")");
             sb.AppendLine("expand_mode = 1");   // EXPAND_IGNORE_SIZE: rect drives display (uGUI Fill stretch)
-            if (n.ImgType == 2) sb.AppendLine("; unity sprite type: Sliced (9-slice stretch not applied)");
+            if (n.ImgType == 3) sb.AppendLine("stretch_mode = 1");   // STRETCH_TILE for Unity Tiled images
             if (n.ImgType == 4 && n.FillAmount < 1f) sb.AppendLine($"; unity filled sprite, fillAmount={F3(n.FillAmount)} (not applied)");
         }
 
@@ -587,8 +644,6 @@ class UiExporter
         if (Math.Abs(n.GroupAlpha - 1f) > 0.002f)
             sb.AppendLine($"modulate = Color(1, 1, 1, {F3(n.GroupAlpha)})");
 
-        if (underButton && type != "Button")
-            sb.AppendLine("mouse_filter = 2");   // let the Button receive clicks
 
         sb.AppendLine();
 
@@ -605,13 +660,50 @@ class UiExporter
                 Rect = n.Rect,
                 ParentRectForEmit = n.Rect,
                 ForceFullRect = true,
+                RaycastTarget = false,
             });
+        }
+        // a LayoutGroup that also carries a graphic gets a full-rect background
+        // child so the container keeps its visual without blocking layout
+        if ((n.IsVLayout || n.IsHLayout) && (n.HasImage || n.HasRawImage))
+        {
+            ordered.Insert(0, new UINode
+            {
+                Name = "_Background",
+                HasImage = n.HasImage,
+                HasRawImage = n.HasRawImage && !n.HasImage,
+                ImageSprite = n.ImageSprite,
+                RawTexture = n.RawTexture,
+                ImgType = n.ImgType,
+                SpriteBorder = n.SpriteBorder,
+                ImgColor = n.ImgColor,
+                Rect = n.Rect,
+                ParentRectForEmit = n.Rect,
+                ForceFullRect = true,
+                RaycastTarget = false,
+            });
+            n.HasImage = false;   // background emitted; container itself is pure
+            n.HasRawImage = false;
         }
         ordered.AddRange(n.Children);
 
+        bool parentIsContainer = n.IsVLayout || n.IsHLayout;
         foreach (var c in ordered)
         {
-            c.AnchorBlock = BuildAnchorBlock(c);
+            // Container children are laid out by the container at runtime -
+            // baked anchor/offset blocks are stale and only fight the layout.
+            if (parentIsContainer)
+            {
+                c.AnchorBlock = "layout_mode = 2\n";
+                if (n.ChildControlWidth)
+                    c.AnchorBlock += $"size_flags_horizontal = {(n.ChildForceExpandWidth ? 15 : 3)}\n";
+                if (n.ChildControlHeight)
+                    c.AnchorBlock += $"size_flags_vertical = {(n.ChildForceExpandHeight ? 15 : 3)}\n";
+            }
+            else
+            {
+                c.AnchorBlock = BuildAnchorBlock(c);
+            }
             EmitNode(c, parentPath == "." ? name : $"{parentPath}/{name}", em, underButton);
         }
     }
