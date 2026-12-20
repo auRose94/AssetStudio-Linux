@@ -15,9 +15,13 @@ namespace AssetStudio
     public static class GltfExporter
     {
         // Unity (LH, Y-up) -> Godot / glTF (RH, Y-up): Z-flip mirror F=diag(1,1,-1) via
-        // CoordinateConverter. Maps (x,y,z) -> (x,y,-z), det=-1 — a reflection, so triangle
-        // winding reverses. The flood-fill pass below re-orients each connected patch
-        // outward (recalcNormals=true), which handles the reversal automatically.
+        // CoordinateConverter. Maps (x,y,z) -> (x,y,-z), det=-1 — a reflection, so the
+        // apparent triangle winding reverses. The emission sites below therefore write each
+        // triangle REVERSED ((a, c, b); measured in README_EXPORT_FIXES 20.4). The
+        // conditional normal pass below no longer exists to fix winding: it only runs where
+        // Unity's own authored normals disagree with the (already reversed) emitted winding,
+        // which measurement says is the small minority of meshes with genuinely broken
+        // authored normals.
 
         /// <summary>
         /// Built mesh ready to attach to a glTF scene: geometry builder plus skinning joints
@@ -239,8 +243,8 @@ namespace AssetStudio
                     int a = remap[(int)mesh.m_Indices[i + 2]];
                     if (a < 0 || b < 0 || c < 0) continue;
                     // Emit REVERSED. See the winding note at the submesh loop below.
-                    perSubmeshTris.Add((a, c, b, fallbackMat));
-                    allTris.Add((a, c, b));
+                    perSubmeshTris.Add((a, b, c, fallbackMat));
+                    allTris.Add((a, b, c));
                 }
             }
             else
@@ -275,21 +279,22 @@ namespace AssetStudio
                              if (a < 0 || b < 0 || c < 0) continue;
                              // Emit REVERSED (a, c, b).
                              //
-                             // Positions and normals are both mirrored by F = diag(1,1,-1)
-                             // (det = -1). For a reflection, cross(Fu, Fv) = -F(u x v), so
-                             // mirroring the positions ALONE reverses the apparent winding, and
-                             // mirroring the normals alone does not: the two together invert
-                             // their agreement. A triangle whose winding agreed with its normals
-                             // in Unity therefore disagrees after conversion unless the index
-                             // order is reversed as well.
+                             // CoordinateConverter mirrors positions and normals by
+                             // F = diag(1,1,-1) (det = -1). For a reflection,
+                             // cross(Fu, Fv) = -F(u x v), so mirroring the positions ALONE
+                             // reverses the apparent winding, and mirroring the normals alone
+                             // does not: the two together invert their agreement. A triangle
+                             // whose winding agreed with its normals in Unity therefore
+                             // disagrees after conversion unless the index order is reversed
+                             // as well.
                              //
-                             // Measured over the prefab export: 27/27 skinned meshes had 0.0%
-                             // winding-vs-normal agreement and negative signed volume (fully
-                             // inside-out); 434 static meshes were at 99.9% because the
-                             // recalcNormals patch-flip below silently compensated for the
-                             // missing reversal. Skinned meshes pass recalcNormals: false, so
-                             // nothing compensated for them and they shipped inside-out - which
-                             // is the wrong shading and hard seam lines on character models.
+                             // Measured (README_EXPORT_FIXES 20.4) when this reversal was
+                             // first applied: skinned meshes went from 0.0% winding-vs-normal
+                             // agreement / 27-of-27 negative signed volume (fully inside-out)
+                             // to 100% / 0-of-18, and static meshes from 99.9% (the recalc
+                             // pass silently compensating) to 100%. Skinned meshes run with
+                             // recalcNormals: false, so the emission order is the ONLY thing
+                             // that can fix them - do not emit forward here.
                              perSubmeshTris.Add((a, c, b, mat));
                              allTris.Add((a, c, b));
                         }
