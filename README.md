@@ -1,4 +1,18 @@
 # AssetStudio
+
+> ### About this fork (KoboldKare Godot port tooling)
+>
+> This is a heavily extended fork used by the **KoboldKare Godot
+> fan-recreation project** to export Unity assets into Godot 4 ready form.
+> On top of upstream AssetStudio it adds a headless export pipeline
+> (`TestCLI`): scene/prefab → GLB with correct Z-flip transform composition,
+> material extraction with source-shader provenance, Unity Terrain heightmap
+> → mesh GLB, prefab-instance export, animation export, and a `.tscn`
+> writer. Build/run notes (including dotnet SDK 10 quirks) live in the port
+> project's `docs/HANDOFF_WAVE6.md`.
+>
+> Upstream notice below is preserved unmodified.
+
 [![Build status](https://ci.appveyor.com/api/projects/status/rnu7l90422pdewx4?svg=true)](https://ci.appveyor.com/project/Perfare/assetstudio/branch/master/artifacts)
 
 **None of the repo, the tool, nor the repo owner is affiliated with, or sponsored or authorized by, Unity Technologies or its affiliates.**
