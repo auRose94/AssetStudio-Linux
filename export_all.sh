@@ -68,10 +68,15 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUILD_DIR="$SCRIPT_DIR/TestCLI/bin/Release/net8.0"
 
-# Build if needed
-if [ ! -f "$BUILD_DIR/TestCLI.dll" ]; then
+# Build if needed — including when any source is newer than the DLL. An mtime-only "is the
+# DLL present" check silently ran yesterday's binary after a source edit, which cost a whole
+# debug round (commands looked missing from a freshly-built tree).
+if [ ! -f "$BUILD_DIR/TestCLI.dll" ] || find "$SCRIPT_DIR/TestCLI" "$SCRIPT_DIR/AssetStudio" \
+        "$SCRIPT_DIR/AssetStudioUtility" -name '*.cs' -newer "$BUILD_DIR/TestCLI.dll" 2>/dev/null | head -1 | grep -q .; then
     echo "Building TestCLI..."
-    dotnet build "$SCRIPT_DIR/TestCLI/TestCLI.csproj" -c Release --nologo > /dev/null 2>&1
+    dotnet build "$SCRIPT_DIR/TestCLI/TestCLI.csproj" -c Release --no-incremental --nologo > /dev/null 2>&1 || {
+        echo "BUILD FAILED"; exit 1;
+    }
 fi
 
 echo "=============================================="
@@ -306,12 +311,15 @@ PYEOF
             echo "                instance core prefabs). Run the base export first."
         fi
 
+        # --source-assets lets the shader step find the game's .shadergraph sources (mods ship
+        # no shader assets of their own; their materials reuse the base game's).
         # A failing mod must not abort the run: keep going and record it.
         if dotnet "$BUILD_DIR/TestCLI.dll" \
                 --export-pipeline "$bundles" \
                 --out "$out" \
                 --game "$GAME_BUNDLES_DIR" \
                 --textures-dir "$OUTPUT_ROOT/resources/textures" \
+                ${SOURCE_ASSETS:+--source-assets "$SOURCE_ASSETS"} \
                 "${prefab_args[@]}" \
                 > "$OUTPUT_ROOT/logs/mod_$mod_id.log" 2>&1; then
             ok=$((ok + 1))
@@ -329,6 +337,60 @@ PYEOF
     echo ""
     echo "  mods: $ok/$total exported, $scenes_total scene(s) total"
     echo "  manifest: $mod_manifest"
+
+    # ---- Re-apply hand-fixed scenes ------------------------------------------
+    #
+    # Some scenes have been corrected BY HAND in the Godot editor and those corrections
+    # are not reproducible by the exporter - they are the reference the exporter is being
+    # measured against. A plain re-export silently destroys them, because the scene step
+    # writes resources/scenes/<map>.tscn unconditionally.
+    #
+    # manual_fixes/<mod_id>/<map>.tscn is the protected master copy. It lives outside
+    # OUTPUT_ROOT precisely so no export step can touch it, and it is copied back over the
+    # freshly-exported file after the mod loop. The checksum is verified before the copy, so
+    # a corrupted or truncated master is reported instead of quietly propagated.
+    #
+    # To record a NEW hand fix: edit the scene in Godot, then
+    #   cp Output/mods/<id>/resources/scenes/<map>.tscn manual_fixes/<id>/<map>.tscn
+    #   (cd manual_fixes && find . -name '*.tscn' -exec sha256sum {} + > SHA256SUMS)
+    local fixes_dir
+    fixes_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/manual_fixes"
+    if [ -d "$fixes_dir" ]; then
+        local restored=0 checked=0
+        while IFS= read -r -d '' master; do
+            local rel="${master#"$fixes_dir"/}"
+            local mod_id="${rel%%/*}"
+            local map_name; map_name="$(basename "$master" .tscn)"
+            local target="$OUTPUT_ROOT/mods/$mod_id/resources/scenes/$map_name.tscn"
+            [ -d "$(dirname "$target")" ] || continue
+
+            # Verify the master before overwriting anything with it.
+            if [ -f "$fixes_dir/SHA256SUMS" ]; then
+                local want got
+                want="$(awk -v p="./$rel" '$2 == p {print $1}' "$fixes_dir/SHA256SUMS")"
+                got="$(sha256sum "$master" | awk '{print $1}')"
+                if [ -n "$want" ] && [ "$want" != "$got" ]; then
+                    echo "    WARNING: $rel has been modified since it was recorded"
+                    echo "             expected $want"
+                    echo "             on disk   $got"
+                    echo "             NOT restoring it. Re-record it if the change is intended."
+                    continue
+                fi
+                checked=$((checked + 1))
+            fi
+
+            cp -f "$master" "$target"
+            # Godot keys its imported copy on the source digest but only re-checks on a
+            # filesystem scan, so a stale sidecar would keep serving the pre-fix scene.
+            rm -f "$target.import" 2>/dev/null || true
+            echo "    restored hand-fixed $mod_id/$map_name.tscn"
+            restored=$((restored + 1))
+        done < <(find "$fixes_dir" -mindepth 2 -maxdepth 2 -name '*.tscn' -print0 2>/dev/null)
+
+        if [ "$restored" -gt 0 ]; then
+            echo "  manual fixes: $restored scene(s) restored from $fixes_dir ($checked checksum-verified)"
+        fi
+    fi
 }
 
 echo ""

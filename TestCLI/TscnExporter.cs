@@ -67,6 +67,8 @@ class TscnExporter
         public int BatchedSubmeshOwned;     // renderers whose submesh is already inside an emitted blob
         public int BatchedBlobs;            // combined meshes emitted, chosen via m_StaticBatchInfo
         public int TerrainsEmitted;         // Unity Terrain components turned into heightmap GLBs
+        public int InstanceOverrides;       // prefab-instance children re-emitted as editable overrides
+        public int WaterStandins;           // water planes given the translucent blue stand-in
         public int TerrainsFailed;          // Terrain components whose TerrainData could not be decoded
         public int BakedIdentity;           // baked object exported as-is with identity TRS
         public int BakedDuplicatesSuppressed;  // renderers collapsed onto an already-emitted blob
@@ -100,6 +102,27 @@ class TscnExporter
         public string MeshKey;    // set for mesh nodes (index into mesh order)
         public bool TopLevel;     // ignore the parent's transform (static-batched blobs)
         public List<string> Props; // verbatim property lines (Kind == "mono")
+        public float[] B = new float[9];
+        public float[] O = new float[3];
+    }
+
+    // A prefab-instance child override: the shipped scene bundle is FULLY FLATTENED
+    // (Unity builds contain no PrefabInstance objects), so the scene's own children of an
+    // instance root carry the final, override-applied local transforms - the exact data
+    // the source project kept as prefab-internal m_Modifications and that used to be
+    // dropped (pawnshop pipe_straight_b (8): child "default" pos z=-1, rot -90 deg Z,
+    // which made the pipe spear through the building). We re-emit each scene child's TRS
+    // as a Godot editable-instance override; the scene TRS is authoritative, so this is
+    // correct whether or not it differs from the prefab default.
+    class InstanceOverrideRec
+    {
+        public string EditablePath; // tscn path of the instance node (for [editable path=...])
+        public string NodeParent;   // parent for the override node: instancePath + "/" + the
+                                    // GLB's internal root node (a prefab GLB imports as
+                                    // instanceNode -> glTF root -> children, so overrides for
+                                    // prefab-root-level children hang off the glTF root)
+        public string ChildName;    // must match the GLB's node name (Godot matches by name)
+        public int Index;           // child position among the instance's children
         public float[] B = new float[9];
         public float[] O = new float[3];
     }
@@ -784,6 +807,7 @@ class TscnExporter
 
             // -------------------------------------------------------- walk
             var nodes = new List<NodeRec>();
+            var instanceOverrides = new List<InstanceOverrideRec>();
             var extResources = new List<(string id, string resPath, string type)>();
             var meshOrder = new List<string>();                       // first-use order
             var meshByKey = new Dictionary<string, MeshJob>();
@@ -911,8 +935,9 @@ class TscnExporter
             // Build (once per TerrainData) the heightmap grid mesh as a GLB next to the map's
             // other mesh GLBs and return the absolute path, or null when the data cannot be
             // decoded. Heights are Unity-normalized u16 (0..65535) scaled by m_Scale.y; the
-            // grid is centered on the Terrain's GameObject, x→+X, row index→+Z (Unity's
-            // heightmap orientation), which GltfExporter's Z-flip then converts like any mesh.
+            // grid spans [0..W]x[0..H] from the Terrain's GameObject (Unity anchors terrain
+            // at its MIN CORNER), x→+X, row index→+Z (Unity's heightmap orientation), which
+            // GltfExporter's Z-flip then converts like any mesh.
             string EmitTerrainGlb(long goPid, string goName)
             {
                 if (!terrainCompByGo.TryGetValue(goPid, out var comp)) return null;
@@ -961,9 +986,12 @@ class TscnExporter
                     for (int gx = 0; gx < res; gx++)
                     {
                         int vi = gz * res + gx;
-                        verts[vi * 3 + 0] = (gx / (float)(res - 1) - 0.5f) * sx;
+                        // Unity anchors the Terrain GameObject at the heightmap rect's
+                        // MIN CORNER, not its center — bake 0..W / 0..H so the authored
+                        // node transform lands the sheet exactly where Unity had it.
+                        verts[vi * 3 + 0] = (gx / (float)(res - 1)) * sx;
                         verts[vi * 3 + 1] = heights[vi] * sy;
-                        verts[vi * 3 + 2] = (gz / (float)(res - 1) - 0.5f) * sz;
+                        verts[vi * 3 + 2] = (gz / (float)(res - 1)) * sz;
                         // Smooth grid normal from neighbor height differences.
                         float hl = heights[gz * res + Math.Max(gx - 1, 0)];
                         float hr = heights[gz * res + Math.Min(gx + 1, res - 1)];
@@ -1016,7 +1044,7 @@ class TscnExporter
                         vertexCount = (uint)(res * res),
                         localAABB = new AABB
                         {
-                            m_Center = new Vector3(0, sy * 0.5f, 0),
+                            m_Center = new Vector3(sx * 0.5f, sy * 0.5f, sz * 0.5f),
                             m_Extent = new Vector3(sx * 0.5f, sy * 0.5f, sz * 0.5f),
                         },
                     } },
@@ -1395,6 +1423,44 @@ class TscnExporter
                     // node, keyed by the prefab root name (== the GLB stem).
                     if (prefabRelPaths.TryGetValue(matchedPrefab, out var relMap))
                         EmitPrefabMonoBehaviours(goPid, goPath, matchedPrefab, relMap);
+                    // The shipped scene is FLATTENED: Unity builds serialize prefab instances
+                    // as plain GameObjects, so this node's scene children carry the final,
+                    // override-applied local transforms (the source project kept these as
+                    // prefab-internal m_Modifications - the pawnshop pipe_straight_b (8)
+                    // child "default" pos z=-1 / rot -90 Z that made the pipe spear through
+                    // the building was exactly such a dropped override). Re-emit each child's
+                    // scene TRS as a Godot editable-instance override: the scene TRS is
+                    // authoritative, so this is correct whether or not it differs from the
+                    // prefab default. Recursion still stops here - the GLB already carries
+                    // the subtree geometry; a scene child absent from the GLB gets ADDED by
+                    // Godot's editable-instance mechanism, which restores previously
+                    // dropped scene-added children.
+                    if (t.m_Children != null)
+                    {
+                        for (int ci = 0; ci < t.m_Children.Length; ci++)
+                        {
+                            if (!t.m_Children[ci].TryGet<Transform>(out var childT)) continue;
+                            goByPid.TryGetValue(childT.m_GameObject.m_PathID, out var childGo);
+                            var childRaw = childGo?.m_Name;
+                            if (string.IsNullOrEmpty(childRaw)) continue;
+                            ComposeBasis(childT.m_LocalPosition, childT.m_LocalRotation, childT.m_LocalScale,
+                                out var cb, out var cOrig, out var cbad,
+                                safeName + "/" + childRaw, result.Warnings);
+                            instanceOverrides.Add(new InstanceOverrideRec
+                            {
+                                EditablePath = goPath,
+                                // The prefab GLB imports with an extra root level (glTF root
+                                // node named after the prefab stem), so a prefab-root-level
+                                // child's override parent is one level below the instance.
+                                NodeParent = goPath + "/" + SanitizeNodeName(matchedPrefab),
+                                ChildName = SanitizeNodeName(childRaw),
+                                Index = ci,
+                                B = cb,
+                                O = cOrig,
+                            });
+                            result.InstanceOverrides++;
+                        }
+                    }
                     continue;
                 }
 
@@ -1458,6 +1524,23 @@ class TscnExporter
                         catch (Exception me)
                         {
                             result.Warnings.Add($"materials for '{rawName}': {me.Message}");
+                        }
+                        // Water planes (Unity builtin quads named Water/WaterPlane/WaterDeepPlane,
+                        // island oceans) resolve no material in the bundle and would render as
+                        // OPAQUE WHITE sheets that bury the whole terrain beneath them. A
+                        // translucent blue stand-in keeps the water readable and the land visible
+                        // until real water materials are ported.
+                        if ((builtMats == null || builtMats.Length == 0) &&
+                            (rawName ?? mesh.m_Name ?? "").IndexOf("water", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            builtMats = new[]
+                            {
+                                new SharpGLTF.Materials.MaterialBuilder("water_standin")
+                                    .WithDoubleSide(false)
+                                    .WithBaseColor(new SN.Vector4(0.16f, 0.38f, 0.55f, 0.55f))
+                                    .WithAlpha(SharpGLTF.Materials.AlphaMode.BLEND),
+                            };
+                            result.WaterStandins++;
                         }
 
                         var meshMapDir = Path.Combine(projectRoot ?? ".", "models", "maps", mapName);
@@ -1661,6 +1744,23 @@ class TscnExporter
                             w.WriteLine();
                             break;
                     }
+                }
+
+                // Editable-instance child overrides. Godot requires one [editable path=...]
+                // marker per instance that is edited; the override nodes themselves must
+                // reference the instanced child BY NAME (index ties it to the child slot).
+                // Markers go after all node blocks, matching Godot's own writer.
+                if (instanceOverrides.Count > 0)
+                {
+                    w.WriteLine();
+                    foreach (var o in instanceOverrides)
+                    {
+                        w.WriteLine($"[node name=\"{o.ChildName}\" parent=\"{o.NodeParent}\" index=\"{o.Index}\"]");
+                        w.WriteLine($"transform = Transform3D({F(o.B[0])}, {F(o.B[1])}, {F(o.B[2])}, {F(o.B[3])}, {F(o.B[4])}, {F(o.B[5])}, {F(o.B[6])}, {F(o.B[7])}, {F(o.B[8])}, {F(o.O[0])}, {F(o.O[1])}, {F(o.O[2])})");
+                        w.WriteLine();
+                    }
+                    foreach (var p in instanceOverrides.Select(o => o.EditablePath).Distinct())
+                        w.WriteLine($"[editable path=\"{p}\"]");
                 }
             }
 
