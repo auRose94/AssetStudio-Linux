@@ -40,13 +40,21 @@ class PrefabExporter
 
     // Root transform stripped from a prefab's scene root, keyed by that root's transform pathID.
     // Direct children compose it into their own local TRS so no placement is lost.
-    private static Dictionary<long, (SN.Vector3 T, SN.Quaternion R, SN.Vector3 S)> s_rootPush;
 
     /// <summary>Prefabs whose root GameObject carried the geometry, so the stripped root
     /// transform had no child to fold into and was re-parented onto a synthetic node
     /// instead. These were the ones that exported lying on their side.</summary>
     public static int RootGeometryRefolded => s_rootGeometryRefolded;
     private static int s_rootGeometryRefolded;
+
+    /// <summary>
+    /// SkinnedMeshRenderers whose mesh had no bind poses, so they were exported as rigid meshes
+    /// instead of being dropped. These are meshes Unity never deforms - a rigid part that uses a
+    /// SkinnedMeshRenderer only so it can follow a bone, such as the bellcollar mod's 'BCTag' name
+    /// tag. They used to vanish entirely, taking their material with them.
+    /// </summary>
+    public static int RigidFromUnskinned => s_rigidFromUnskinned;
+    private static int s_rigidFromUnskinned;
 
     // Animation path-hash -> bone path, built once per run from every Avatar's
     // transform-offset table. Null until first use.
@@ -550,7 +558,7 @@ class PrefabExporter
         // AlarmClock scale [100,100,100], AnimatableKobold at [-129.9, 50.9, 908.4]). Emitting
         // that on the root AND letting the scene write the instance transform applied the
         // placement twice, piling every prefab on top of the others in the exported map.
-        // The stripped transform is recorded and composed into each direct child's local TRS.
+        bool rootStripped = false;
         if (parentNode == null)
         {
             var rootT = CoordinateConverter.ConvertPosition(
@@ -571,68 +579,43 @@ class PrefabExporter
                 nodeByTransformPathId[t.m_PathID].UseTranslation().Value = SN.Vector3.Zero;
                 nodeByTransformPathId[t.m_PathID].UseRotation().Value = SN.Quaternion.Identity;
                 nodeByTransformPathId[t.m_PathID].UseScale().Value = SN.Vector3.One;
-                s_rootPush[t.m_PathID] = (rootT, rootR, rootS);
+                rootStripped = true;
             }
         }
 
-        // If our parent was a prefab root whose transform was stripped above, fold that
-        // transform into this (direct child's) local TRS so the geometry keeps its authored
-        // placement inside the prefab while the root itself stays identity.
-        if (t.m_Father.TryGet<Transform>(out var father) &&
-            s_rootPush.TryGetValue(father.m_PathID, out var push))
-        {
-            var nb = nodeByTransformPathId[t.m_PathID];
-            var curT = nb.Translation?.Value ?? SN.Vector3.Zero;
-            var curR = nb.Rotation?.Value ?? SN.Quaternion.Identity;
-            var curS = nb.Scale?.Value ?? SN.Vector3.One;
-
-            // ROTATION ONLY.
-            //
-            // This used to push the whole stripped root TRS:
-            //     p = push.T + rotate(push.R, curT * (curS * push.S));  s = curS * push.S
-            // but a prefab instance's transform REPLACES the prefab asset root's, so the .tscn
-            // node already carries the root's placement. push.T and push.S were counted twice:
-            // measured on a real export, AlarmClock came out 100 x 100 = 10000 (wanted 100) and
-            // Crystal_1 100 x 56.2 = 5621. push.T is the same mistake and is the visible gap
-            // between prefab instances. Only the rotation belongs here - the orientation is the
-            // part the asset owns, the placement is the instance's.
-            //
-            // The translation is still rotated by push.R so the child's offset stays expressed
-            // in the same frame as its new orientation.
-            var p = SN.Vector3.Transform(curT, push.R);
-            var q = push.R * curR;
-
-            nb.UseTranslation().Value = p;
-            nb.UseRotation().Value = SN.Quaternion.Normalize(q);
-            nb.UseScale().Value = SafeScale(curS);
-        }
+        // NO FOLD. This used to fold the stripped root's rotation into each direct child
+        // ("the orientation is the part the asset owns"), but that reasoning was wrong: Unity
+        // copies the prefab root's whole TRS onto the instance at instantiation, so the
+        // serialized scene transform ALREADY includes it. Folding it a second time into the
+        // GLB's children mis-rotated the geometry by exactly the prefab root rotation -
+        // measured 2026-10-02 on mainmap: 399 of 892 prefab-instance nodes carried a 90 deg
+        // fold (63 GLB stems, nearly all Rx(-90)), which is the entire "props lying on their
+        // side" bug class (all bushes, all trash cans, the mountain, the fog plane, whole
+        // buildings). A GLB must be pure content in the prefab's local space: identity root,
+        // children with their own authored TRS, nothing pushed.
 
         // Attach meshes
         //
-        // The stripped root transform is normally folded into each direct child, but a prefab
-        // whose root GameObject carries the geometry ITSELF has no such child to hold it. That
-        // is every Z-up .blend/.fbx import, because Unity leaves the axis fix on the prefab
-        // root and hangs the MeshFilter on that same GameObject. The result was a GLB holding
-        // two different orientations at once - DoubleLocker.glb had the locker body on an
-        // identity root (raw Z-up data) while LockerDoorLeft/Right, which did get the fold,
-        // stood at 90 degrees. Give the root's own mesh the same treatment the children get:
-        // a synthetic child carrying the stripped transform, so one GLB is self-consistent.
-        //
-        // This does NOT change what the .tscn instances: their node already carries the full
-        // Unity transform, which is why the map renders correctly today. It only makes the GLB
-        // usable as a standalone prefab in a new scene.
+        // A prefab whose root GameObject carries the geometry ITSELF has no child to hold the
+        // mesh - that is every Z-up .blend/.fbx import, because Unity leaves the axis fix on
+        // the prefab root and hangs the MeshFilter on that same GameObject. When the root was
+        // stripped, it still needs SOME child to hold the mesh on an identity transform (the
+        // root node itself now reads identity while the mesh must keep the geometry where
+        // Unity had it - DoubleLocker.glb used to hold two orientations at once). The child is
+        // a plain identity child: the mesh keeps its authored local-space geometry and the
+        // scene-instance transform carries all placement. It used to receive the stripped
+        // root ROTATION, which double-applied against the instance transform for every such
+        // prefab (same fold bug as the children used to have).
         var geometryNode = nodeByTransformPathId[t.m_PathID];
-        bool rootCarriesGeometry = go != null &&
-            (meshFilterByGoPathId.ContainsKey(go.m_PathID) || smrByGoPathId.ContainsKey(go.m_PathID));
+        bool rootCarriesGeometry = rootStripped &&
+            (meshFilterByGoPathId.ContainsKey(t.m_GameObject.m_PathID) ||
+             smrByGoPathId.ContainsKey(t.m_GameObject.m_PathID));
 
-        if (parentNode == null && rootCarriesGeometry && s_rootPush.TryGetValue(t.m_PathID, out var rootPush))
+        if (parentNode == null && rootCarriesGeometry)
         {
-            // Rotation only, same reasoning as the child fold above: the instance node
-            // supplies the root's placement. Carrying push.S here as well is what inflated
-            // every mesh-on-root prefab by the root's scale factor (AlarmClock 100x too big).
             var synth = new NodeBuilder(name + "_geometry");
             synth.UseTranslation().Value = SN.Vector3.Zero;
-            synth.UseRotation().Value = rootPush.R;
+            synth.UseRotation().Value = SN.Quaternion.Identity;
             synth.UseScale().Value = SN.Vector3.One;
             nodeByTransformPathId[t.m_PathID].AddNode(synth);
             geometryNode = synth;
@@ -643,9 +626,24 @@ class PrefabExporter
         {
             // MeshFilter meshes
             if (meshFilterByGoPathId.TryGetValue(go.m_PathID, out var filter))
-                if (filter.m_Mesh.TryGet<ASMesh>(out var mesh))
+            {
+                ASMesh mesh = null;
+                if (filter.m_Mesh.m_FileID != 0 && BuiltinPrimitives.IsBuiltinPathId(filter.m_Mesh.m_PathID))
+                {
+                    // Unity's "Library/unity default resources" is never shipped, so these PPtrs
+                    // resolve to nothing and the prefab went out EMPTY. PachinkoBallDontSave and
+                    // friends draw a built-in Sphere/Cube — stand in the same generated primitive
+                    // TscnExporter uses (same table, canonical dimensions).
+                    mesh = BuiltinPrimitives.Get(filter.m_Mesh.m_PathID);
+                }
+                else if (filter.m_Mesh.TryGet<ASMesh>(out var m2))
+                {
+                    mesh = m2;
+                }
+                if (mesh != null)
                     ExportMesh(scene, geometryNode, mesh, go, rendererByGoPathId,
                         sourceResolver, modelNameHint, recalcNormals, ref meshCount, ref hasPlaceholderMaterial);
+            }
 
             // SkinnedMeshRenderer meshes
             if (smrByGoPathId.TryGetValue(go.m_PathID, out var smr))
@@ -688,8 +686,29 @@ class PrefabExporter
         if (placeholder) hasPlaceholderMaterial = true;
         
         var built = GltfExporter.BuildMesh(mesh, mats, false); // Don't recalc normals for skinned meshes
+        if (built == null) return;
 
-        if (built == null || built.SkinJoints == null) return;
+        if (built.SkinJoints == null)
+        {
+            // A SkinnedMeshRenderer whose mesh carries NO bind poses is not deformed by Unity -
+            // it is a rigid mesh that happens to use a SkinnedMeshRenderer because it needs to
+            // follow a bone (the bellcollar mod's 'BCTag' name tag is exactly this: a rigid plate
+            // parented to the collar, 7 bone references, no m_BindPose). BuildMesh only fills
+            // SkinJoints when useSkin, i.e. hasSkin && boneCount > 0, so SkinJoints comes back
+            // null and this used to `return` - silently dropping the object and its material.
+            //
+            // Measured on the bellcollar mod: BCBlackDaddy.glb exported 4 materials
+            // (LeatherBlack, Bells, Metal, Plate_daddy) and none of the tag_* materials, because
+            // the BCTag object was dropped here. Every one of the 48 collars therefore showed
+            // only the collar's own plate, sampled from the 7-tag PLATES_NEW atlas, and read as
+            // the wrong role's name.
+            //
+            // Export it as a rigid mesh instead. That is what Unity draws, and losing the
+            // geometry is strictly worse than the skin being absent.
+            scene.AddRigidMesh(built.Builder, node);
+            s_rigidFromUnskinned++;
+            return;
+        }
 
         // Joints must be the REAL bone nodes from the walked transform tree, so the exported
         // GLB carries a real skeleton (parent/child bone hierarchy) that Godot can turn into
@@ -897,8 +916,8 @@ class PrefabExporter
         s_meshFilterByGoPathId = new Dictionary<long, MeshFilter>();
         s_rendererByGoPathId = new Dictionary<long, List<Component>>();
         s_smrByGoPathId = new Dictionary<long, SkinnedMeshRenderer>();
-        s_rootPush = new Dictionary<long, (SN.Vector3 T, SN.Quaternion R, SN.Vector3 S)>();
         s_rootGeometryRefolded = 0;
+        s_rigidFromUnskinned = 0;
 
         foreach (var f in am.assetsFileList)
             foreach (var o in f.Objects)
