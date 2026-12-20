@@ -29,8 +29,10 @@ jobs:
           Start-Process -FilePath "fbxpdb.exe" /S -Wait
           cd ..
 
-      - name: Nuget Restore
-        run: nuget restore
+      # No "nuget restore" step: everything is PackageReference, and the classic CLI
+      # restores SharpGLTF's FULL TFM list (incl. net10.0), which the SDK-8 pin in
+      # global.json cannot infer (NETSDK1045). msbuild's implicit restore evaluates
+      # only the single leg each /p:TargetFramework= invocation forces.
 
       - name: Build .Net472
         run: msbuild /p:Configuration=Release /p:TargetFramework=net472 /verbosity:minimal
