@@ -64,6 +64,15 @@ namespace AssetStudio
     {
         public PPtr<Shader> m_Shader;
         public UnityPropertySheet m_SavedProperties;
+        /// <summary>Shader keywords (m_ValidKeywords on 2021.3+, legacy m_ShaderKeywords
+        /// otherwise). Gates rendering state the SavedProperties alone cannot express:
+        /// _EMISSION (Unity keeps a stale _EmissionColor/_EmissionMap slot when the
+        /// emission checkbox is off) and ALPHATEST_ON (Standard cutout without _AlphaClip).</summary>
+        public string[] Keywords = System.Array.Empty<string>();
+        /// <summary>True when Keywords came from m_ValidKeywords (2021.3+): the list is
+        /// authoritative — an absent keyword means the feature is OFF. For legacy files the
+        /// list is best-effort and callers may fall back to value heuristics.</summary>
+        public bool KeywordsAuthoritative;
 
         public Material(ObjectReader reader) : base(reader)
         {
@@ -78,10 +87,15 @@ namespace AssetStudio
             {
                 var m_ValidKeywords = reader.ReadStringArray();
                 var m_InvalidKeywords = reader.ReadStringArray();
+                Keywords = m_ValidKeywords ?? System.Array.Empty<string>();
+                KeywordsAuthoritative = true;
             }
             else if (version[0] >= 5) //5.0 ~ 2021.2
             {
                 var m_ShaderKeywords = reader.ReadAlignedString();
+                Keywords = string.IsNullOrEmpty(m_ShaderKeywords)
+                    ? System.Array.Empty<string>()
+                    : m_ShaderKeywords.Split(' ', System.StringSplitOptions.RemoveEmptyEntries);
             }
 
             if (version[0] >= 5) //5.0 and up

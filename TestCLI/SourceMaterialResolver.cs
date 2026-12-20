@@ -28,12 +28,36 @@ class SourceMaterialResolver
     private Dictionary<string, MatDef> matsByName;
     private Dictionary<string, Image<Rgba32>> texCache;
 
+    /// <summary>The source tree root this resolver was built from (null when none).</summary>
+    public string Root => assetsRoot;
+
+    /// <summary>
+    /// A material's shader, resolved through the source tree: .mat files store the shader by
+    /// GUID (m_Shader: {fileID: 4800000, guid: ...}), and the sibling .meta maps that GUID to
+    /// the .shader or .shadergraph file. This fills the shader name the bundles rarely contain
+    /// (most of this game's shaders are not serialized into any bundle) and flags ShaderGraphs
+    /// so downstream tooling can bind the VisualShader .tres conversions. The lookup handed to
+    /// GltfMaterialBuilder is keyed by material name.
+    /// </summary>
+    private Dictionary<string, GltfMaterialBuilder.ShaderRef> shaderRefByGuid = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, GltfMaterialBuilder.ShaderRef> shaderRefByMat = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Lookup installed into GltfMaterialBuilder; keyed by material name.</summary>
+    public GltfMaterialBuilder.ShaderRef TryGetShaderRef(string materialName)
+        => materialName != null && shaderRefByMat.TryGetValue(materialName, out var r) ? r : null;
+
+    public static void InstallShaderLookup(SourceMaterialResolver resolver)
+    {
+        GltfMaterialBuilder.ShaderLookup = resolver == null ? null : resolver.TryGetShaderRef;
+    }
+
     class MatDef
     {
         public string Name;
         public string Path;
         public string BaseMapGuid;      // _BaseMap (URP) or _MainTex (Built-in)
         public string NormalMapGuid;
+        public string ShaderGuid;       // m_Shader's guid in the .mat
         public SN.Vector4 BaseColor = new SN.Vector4(1, 1, 1, 1);
     }
 
@@ -42,9 +66,66 @@ class SourceMaterialResolver
         this.assetsRoot = assetsRoot;
         BuildIndexes();
         IndexConvention();
+        ResolveShaderIndexes();
         var matFileCount = Directory.EnumerateFiles(assetsRoot, "*.mat", SearchOption.AllDirectories).Count();
         Console.WriteLine($"  .mat files found: {matFileCount}, parse succeeded for {matsByName.Count}");
         Console.WriteLine($"  convention index: {_conventionIndex.Count} *_BaseMap.png files");
+        Console.WriteLine($"  shader index: {shaderRefByGuid.Count} shaders by guid, {shaderRefByMat.Count} by material");
+    }
+
+    /// <summary>
+    /// Material -> Shader resolution through the source tree. Every .shader/.shadergraph's
+    /// sibling .meta gives the GUID -> file map; every .mat's m_Shader guid names the source; the
+    /// .shader's first line gives Unity's display name (ShaderGraph graphs are named
+    /// 'Shader Graphs/&lt;file>' in-game, matching what materials record).
+    /// </summary>
+    private void ResolveShaderIndexes()
+    {
+        foreach (var kv in guidToPath)
+        {
+            var ext = Path.GetExtension(kv.Value).ToLowerInvariant();
+            if (ext != ".shader" && ext != ".shadergraph") continue;
+            try
+            {
+                var shaderRef = new GltfMaterialBuilder.ShaderRef
+                {
+                    SourceRel = Path.GetRelativePath(assetsRoot, kv.Value),
+                    Kind = ext == ".shadergraph" ? "shadergraph" : "shader",
+                };
+                if (ext == ".shader")
+                {
+                    // Shader name is not always line 1 — Amplify Shader Editor shaders carry
+                    // comment headers (+ BOM, CRLF) before 'Shader "..."'.
+                    string name = null;
+                    foreach (var line in File.ReadLines(kv.Value))
+                    {
+                        var match = System.Text.RegularExpressions.Regex.Match(line,
+                            @"^\s*Shader\s+""([^""]+)""");
+                        if (match.Success) { name = match.Groups[1].Value; break; }
+                        if (name == null && line.TrimStart().StartsWith("{")) break; // ran past the header
+                    }
+                    shaderRef.Name = name;
+                }
+                else
+                {
+                    // Unity titles a ShaderGraph shader "<m_Path>/<base file name>"; record the
+                    // canonical form plus the bare graph name (both match on lookup).
+                    shaderRef.Name = "Shader Graphs/" + Path.GetFileNameWithoutExtension(kv.Value);
+                }
+                if (!string.IsNullOrEmpty(shaderRef.Name))
+                    shaderRefByGuid[kv.Key] = shaderRef;
+            }
+            catch { }
+        }
+
+        foreach (var def in matsByName.Values)
+        {
+            if (def.ShaderGuid != null && shaderRefByGuid.TryGetValue(def.ShaderGuid, out var shaderRef))
+                shaderRefByMat[def.Name] = shaderRef;
+        }
+
+        // Hand the bundle-side material builder the bridge for GLTF extras.
+        GltfMaterialBuilder.ShaderLookup = TryGetShaderRef;
     }
 
     private void IndexConvention()
@@ -304,7 +385,19 @@ class SourceMaterialResolver
         {
             if (line.TrimStart().StartsWith("m_Name:"))
             {
-                def.Name = line.TrimStart().Substring(7).Trim();
+                // A .mat can carry later, empty m_Name: lines (e.g. inside embedded
+                // serialization blocks). The last such line must NOT clobber the real name —
+                // 246 of 519 .mats here failed to parse because an empty trailing m_Name wiped
+                // the name this loop had already read. Keep the first non-empty one.
+                var nm = line.TrimStart().Substring(7).Trim();
+                if (nm.Length > 0) def.Name = nm;
+                continue;
+            }
+            if (line.TrimStart().StartsWith("m_Shader:"))
+            {
+                var guidMatch = Regex.Match(line, @"guid:\s*([0-9a-fA-F]+)");
+                if (guidMatch.Success)
+                    def.ShaderGuid = guidMatch.Groups[1].Value;
                 continue;
             }
             if (line.TrimStart().StartsWith("m_SavedProperties:")) { inProperties = true; continue; }

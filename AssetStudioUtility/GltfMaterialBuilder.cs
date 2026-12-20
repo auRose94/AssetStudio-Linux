@@ -26,6 +26,22 @@ namespace AssetStudio
 {
     public static class GltfMaterialBuilder
     {
+        /// <summary>
+        /// A material's shader as recorded in the Unity SOURCE tree (.mat m_Shader GUID ->
+        /// .shader/.shadergraph file). Most of this game's shaders are not serialized into any
+        /// bundle, so parsed-asset name lookup alone yields "?"; the source-side lookup (installed
+        /// by TestCLI's SourceMaterialResolver) fills the true name, the source-file path (relative
+        /// to the resolved source tree) and the kind, all of which land in the material's glTF
+        /// extras so Godot-side tooling can bind the readable code / VisualShader conversion.
+        /// </summary>
+        public class ShaderRef
+        {
+            public string Name;
+            public string SourceRel;
+            public string Kind;
+        }
+
+        public static Func<string, ShaderRef> ShaderLookup;
         // Cache decoded textures across materials in one export session — many materials
         // share the same 2K/4K textures, and PNG encoding is the dominant cost.
         //
@@ -125,20 +141,27 @@ namespace AssetStudio
                     shaderName = sh.m_Name;
             }
             catch { }
+            ShaderRef srcRef = null;
+            try
+            {
+                srcRef = ShaderLookup?.Invoke(mat.m_Name);
+            }
+            catch { }
+            var resolvedName = shaderName != "?" ? shaderName
+                : srcRef != null && !string.IsNullOrEmpty(srcRef.Name) ? srcRef.Name : "?";
             builder.Extras = new System.Text.Json.Nodes.JsonObject
             {
                 ["unityMaterial"] = mat.m_Name ?? "",
-                ["unityShader"] = shaderName,
+                ["unityShader"] = resolvedName,
                 ["unityWorkflow"] = GetFloat(mat, "_WorkflowMode")?.ToString("F1") ?? "unknown",
+                ["unityShaderSource"] = srcRef?.SourceRel,
+                ["unityShaderKind"] = srcRef?.Kind,
             };
 
             // Base color factor from _Color. URP/HDRP also use _BaseColor (same semantic).
             var baseColor = GetColor(mat, "_Color") ?? GetColor(mat, "_BaseColor") ?? new SN.Vector4(1, 1, 1, 1);
             builder.WithBaseColor(baseColor);
 
-            // URP stores specular workflow differently from metallic.
-            //   _WorkflowMode 0 = Specular (use _SpecColor + _SpecGlossMap; roughness = 1 - smoothness)
-            //   _WorkflowMode 1 = Metallic (use _Metallic + _MetallicGlossMap; roughness = 1 - smoothness)
             // Default to specular (rougher) so props don't come out mirror-shiny.
             float workflow = GetFloat(mat, "_WorkflowMode") ?? 1f;
             float metallic = workflow >= 0.5f ? (GetFloat(mat, "_Metallic") ?? 0f) : 0f;
@@ -151,6 +174,69 @@ namespace AssetStudio
 
             builder.WithMetallicRoughness(metallic, roughness);
 
+            // Alpha handling. Unity says how a material clips/blends:
+            //   URP: _AlphaClip + _Cutoff, _Surface 1 = transparent,
+            //        blend via _SrcBlend/_DstBlend (5/10 = conventional alpha blend).
+            //   Built-in Standard: _Mode float (0 opaque, 1 cutout, 2 fade, 3 transparent)
+            //        plus keywords ALPHATEST_ON / _ALPHABLEND_ON — 2021.3+ stores these in
+            //        m_ValidKeywords, which AssetStudio used to DISCARD (they are captured
+            //        on AssetStudio.Material now). Discarding them is why Standard-shader
+            //        cutout foliage exported OPAQUE and rendered its clipped-away texels.
+            bool hasColorAlpha = baseColor.W < 1f;
+            float alphaClip = GetFloat(mat, "_AlphaClip") ?? 0f;
+            float cutoff = GetFloat(mat, "_Cutoff") ?? 0.5f;
+            bool srcBlendAlpha = (GetFloat(mat, "_SrcBlend") ?? 1f) >= 4.5f && (GetFloat(mat, "_DstBlend") ?? 0f) >= 9.5f;
+            float mode = GetFloat(mat, "_Mode") ?? -1f;
+            bool kwAlphaTest = HasKeyword(mat, "ALPHATEST");
+            bool kwAlphaBlend = HasKeyword(mat, "_ALPHABLEND_ON");
+            bool isCutout = alphaClip > 0.25f                       // URP alpha-clip slider
+                         || kwAlphaTest                             // Standard ALPHATEST_ON
+                         || (mode >= 0.5f && mode < 1.5f);          // _Mode == Cutout
+            bool isFadeOrTransparent = mode >= 1.5f && mode <= 3.5f; // _Mode Fade/Transparent
+            // NB: the game's Foliage material carries _AlphaClip == 0.5 exactly, so "any
+            // believable clip weight" (> .25) is the right test; > .5 would miss it.
+            //
+            // The cutoff is also forced to an EXPLICIT non-default value when it is 0.5: the
+            // glTF default for an absent alphaCutoff is 0.5, but Godot's scene importer was
+            // observed honouring alphaMode=MASK only when alphaCutoff was present (Godot's
+            // own export writes it; SharpGLTF's omission of the equal-to-default value made
+            // the imported materials stay OPAQUE and foliage leaf cards render their clipped
+            // texels as white). 0.499 is visually identical and forces the field out.
+            if (isCutout)
+            {
+                var cutoffOut = Math.Clamp(cutoff, 0f, 1f);
+                if (Math.Abs(cutoffOut - 0.5f) < 1e-4f) cutoffOut = 0.499f;
+                builder.WithAlpha(AlphaMode.MASK, cutoffOut);
+            }
+            else if (kwAlphaBlend || srcBlendAlpha || isFadeOrTransparent)
+            {
+                builder.WithAlpha(AlphaMode.BLEND);
+            }
+            else if (hasColorAlpha && cutoff > 0f)
+            {
+                // Legacy fallback (no keywords, no _Mode): albedo alpha below 1 with a
+                // cutoff present still means cutout.
+                var cutoffOut = Math.Clamp(cutoff, 0f, 1f);
+                if (Math.Abs(cutoffOut - 0.5f) < 1e-4f) cutoffOut = 0.499f;
+                builder.WithAlpha(AlphaMode.MASK, cutoffOut);
+            }
+
+            // Emission gate. Unity serializes a stale _EmissionMap slot and _EmissionColor
+            // on materials whose emission checkbox is OFF — the renderer only emits when
+            // the _EMISSION keyword is set (2021.3+: m_ValidKeywords, authoritative).
+            // Exporting the slot unconditionally is what made random map materials GLOW.
+            // For legacy keyword-less files, fall back to "emission color is non-black".
+            var eCol = GetColor(mat, "_EmissionColor") ?? GetColor(mat, "_EmissiveColor");
+            bool kwEmission = HasKeyword(mat, "_EMISSION");
+            bool emissionEnabled;
+            if (mat.KeywordsAuthoritative)
+                emissionEnabled = kwEmission;
+            else
+                emissionEnabled = kwEmission ||
+                    (eCol.HasValue && (eCol.Value.X + eCol.Value.Y + eCol.Value.Z) > 0.003f);
+
+            bool emissiveTexApplied = false;
+            bool baseColorTexApplied = false;
             foreach (var env in EnumerateTexEnvs(mat))
             {
                 var image = TryGetImage(env.Value.m_Texture);
@@ -179,6 +265,14 @@ namespace AssetStudio
                     case "_BaseColorMap":      // HDRP
                         builder.WithBaseColor(image.Value, baseColor);
                         ApplyTransform(KnownChannel.BaseColor);
+                        baseColorTexApplied = true;
+                        break;
+                    case "_BaseColorMapA":     // game custom shader: second/base albedo
+                    case "_Albedo":            // game custom shader: plain albedo
+                        if (baseColorTexApplied) break;   // a primary albedo already won
+                        builder.WithBaseColor(image.Value, baseColor);
+                        ApplyTransform(KnownChannel.BaseColor);
+                        baseColorTexApplied = true;
                         break;
                     case "_BumpMap":
                     case "_NormalMap":
@@ -199,15 +293,25 @@ namespace AssetStudio
                         ApplyTransform(KnownChannel.MetallicRoughness);
                         break;
                     case "_EmissionMap":
-                        var e = GetColor(mat, "_EmissionColor") ?? GetColor(mat, "_EmissiveColor") ?? SN.Vector4.One;
+                        if (!emissionEnabled) break;   // stale slot, checkbox off — no glow
+                        var e = (eCol ?? SN.Vector4.One);
                         builder.WithEmissive(image.Value, new SN.Vector3(e.X, e.Y, e.Z));
                         ApplyTransform(KnownChannel.Emissive);
+                        emissiveTexApplied = true;
                         break;
                     case "_OcclusionMap":
                         builder.WithOcclusion(image.Value);
                         ApplyTransform(KnownChannel.Occlusion);
                         break;
                 }
+            }
+
+            // Emission enabled with no map: the color alone still glows in Unity.
+            if (emissionEnabled && !emissiveTexApplied && eCol.HasValue)
+            {
+                var rgb = new SN.Vector3(eCol.Value.X, eCol.Value.Y, eCol.Value.Z);
+                if (rgb.X + rgb.Y + rgb.Z > 0.003f)
+                    builder.WithEmissive(rgb);
             }
 
             return builder;
@@ -280,6 +384,20 @@ namespace AssetStudio
                 if (kv.Key == name) return kv.Value;
             }
             return null;
+        }
+
+        /// <summary>Keyword test, case-insensitive contains so "ALPHATEST" matches both the
+        /// legacy "ALPHATEST_ON" and 2021.3+ "_ALPHATEST_ON" spellings.</summary>
+        private static bool HasKeyword(Material mat, string keyword)
+        {
+            var kws = mat.Keywords;
+            if (kws == null || kws.Length == 0) return false;
+            foreach (var kw in kws)
+            {
+                if (string.IsNullOrEmpty(kw)) continue;
+                if (kw.IndexOf(keyword, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            }
+            return false;
         }
 
         private static string Sanitize(string name)

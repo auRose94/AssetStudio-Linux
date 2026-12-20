@@ -97,6 +97,8 @@ class Program
         catch (Exception e)
         {
             Console.WriteLine($"[error] {e.GetType().Name}: {e.Message}");
+            if (e is TypeInitializationException || e.InnerException != null)
+                Console.WriteLine($"[error-inner] {e.InnerException?.GetType().Name}: {e.InnerException?.Message}\n{e.InnerException?.StackTrace}");
             Environment.Exit(1);
         }
     }
