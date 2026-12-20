@@ -166,7 +166,18 @@ namespace AssetStudio
         public int[] UnpackInts()
         {
             if (m_NumItems == 0 || m_Data == null || m_Data.Length == 0)
+            {
+                // A packed vector whose m_BitSize is 0 stores every item as the zero value with
+                // NO data bytes (0 bits/item x N items = 0 bytes). Those vectors are real and
+                // common — every TerrainWrap mesh on mainmap carries m_TangentSigns/m_NormalSigns
+                // in this state — and returning an EMPTY array here made DecompressCompressedMesh
+                // crash indexing signs[i] (IndexOutOfRangeException, 79 unparsed Meshes ->
+                // 79 missing terrain tiles -> holes all over the map). Return N zeros instead.
+                // A nonzero m_BitSize with no bytes would be genuinely corrupt; keep that loud.
+                if (m_NumItems > 0 && m_BitSize == 0)
+                    return new int[m_NumItems];
                 return Array.Empty<int>();
+            }
 
             var data = new int[m_NumItems];
             int indexPos = 0;
