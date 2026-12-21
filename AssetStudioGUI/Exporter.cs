@@ -374,8 +374,9 @@ namespace AssetStudioGUI
                     return ExportMonoBehaviour(item, exportPath);
                 case ClassIDType.Font:
                     return ExportFont(item, exportPath);
-                case ClassIDType.Mesh:
-                    return ExportMesh(item, exportPath);
+                // (the second `case ClassIDType.Mesh:` that used to sit here was
+                // dead weight from the glTF-branch edit -- the Mesh case above
+                // already handles it, and the duplicate tripped CS0152, run #11)
                 case ClassIDType.VideoClip:
                     return ExportVideoClip(item, exportPath);
                 case ClassIDType.MovieTexture:

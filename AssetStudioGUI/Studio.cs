@@ -17,7 +17,11 @@ namespace AssetStudioGUI
     {
         Convert,
         Raw,
-        Dump
+        Dump,
+        // Appended last so existing members keep their values. Exporter.cs's
+        // Mesh branch routes here for glTF mesh export (ExportGltfMesh); the
+        // member was referenced but never declared -- CS0117, CI run #11.
+        Gltf
     }
 
     internal enum ExportFilter
