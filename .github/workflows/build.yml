@@ -36,45 +36,43 @@ jobs:
       #  - one restore per leg overwrites the SAME obj/project.assets.json each time
       #    -- last leg wins, earlier legs' targets vanish (NETSDK1005, runs #4/#6);
       #  - the assets file must contain EVERY target any build step resolves:
-      #    the app projects need the three build legs, and SharpGLTF -- whose TFMs
+      #    the app projects need the two build legs, and SharpGLTF -- whose TFMs
       #    are netstandard2.0/2.1, net6.0, net8.0, net10.0 -- is resolved at build
-      #    time by nearest TFM (netstandard2.0 from net472, netstandard2.1 from
-      #    net5.0-windows, net6.0 from net6.0-windows).
-      # So: one sln restore with the union of the three build legs, then re-restore
+      #    time by nearest TFM (netstandard2.1 from net5.0-windows, net6.0 from
+      #    net6.0-windows).
+      # So: one sln restore with the union of the two build legs, then re-restore
       # the three SharpGLTF projects LAST with their nearest-TFM union. %3B is the
       # msbuild escape for ';' (the /p: parser splits on bare ';', MSB1006, run #5).
       # SDK 8 is the era SharpGLTF's last-good source build comes from
       # (TestCLI/rebuild.sh documents the SDK-10 multi-TFM breakage; these forced
       # unions never take that path).
+      #
+      # net472 leg DROPPED (run #7, 2026-12-21): the fork's post-September exporter
+      # code uses net5+/6-only BCL APIs (Path.GetRelativePath, SHA1.HashData,
+      # Convert.ToHexString, System.Text.Json.Nodes, C#8 syntax) and the net472
+      # leg has never compiled since -- it was masked by the deprecated-artifact
+      # auto-kill era. This fork is Linux-focused; the Win7-era .NET Framework
+      # artifact is not worth polyfilling. The csproj TFM lists stay untouched
+      # (local net8.0 builds don't touch the net472 leg either).
 
       - name: Restore
         shell: pwsh
         run: |
-          msbuild /t:Restore "/p:TargetFrameworks=net472%3Bnet5.0-windows%3Bnet6.0-windows" /verbosity:minimal
+          msbuild /t:Restore "/p:TargetFrameworks=net5.0-windows%3Bnet6.0-windows" /verbosity:minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           foreach ($proj in @(
             "SharpGLTF/src/SharpGLTF.Core/SharpGLTF.Core.csproj",
             "SharpGLTF/src/SharpGLTF.Runtime/SharpGLTF.Runtime.csproj",
             "SharpGLTF/src/SharpGLTF.Toolkit/SharpGLTF.Toolkit.csproj")) {
-            msbuild $proj /t:Restore "/p:TargetFrameworks=netstandard2.0%3Bnetstandard2.1%3Bnet6.0" /verbosity:minimal
+            msbuild $proj /t:Restore "/p:TargetFrameworks=netstandard2.1%3Bnet6.0" /verbosity:minimal
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-
-      - name: Build .Net472
-        run: msbuild /p:Configuration=Release /p:TargetFramework=net472 /verbosity:minimal
 
       - name: Build .Net5
         run: msbuild /t:AssetStudioGUI:publish /p:Configuration=Release /p:TargetFramework=net5.0-windows /p:SelfContained=false /verbosity:minimal
 
       - name: Build .Net6
         run: msbuild /t:AssetStudioGUI:publish /p:Configuration=Release /p:TargetFramework=net6.0-windows /p:SelfContained=false /verbosity:minimal
-
-      - name: Upload .Net472 Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: AssetStudio.net472
-          path: AssetStudioGUI/bin/Release/net472
-          if-no-files-found: error
 
       - name: Upload .Net5 Artifact
         uses: actions/upload-artifact@v4
