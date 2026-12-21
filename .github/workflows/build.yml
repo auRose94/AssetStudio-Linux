@@ -29,28 +29,43 @@ jobs:
           Start-Process -FilePath "fbxpdb.exe" /S -Wait
           cd ..
 
-      # Restore strategy: the classic "nuget restore" step restores SharpGLTF's FULL
-      # TFM list (incl. net10.0), which the SDK-8 pin in global.json cannot infer
-      # (NETSDK1045) -- but plain msbuild on the .sln does NOT implicitly restore
-      # either (NETSDK1004: no project.assets.json). So restore per leg with the
-      # same /p:TargetFramework= the build forces: single-leg evaluation, no
-      # net10.0 inference, SDK 8 (the era SharpGLTF's last-good source build
-      # comes from -- TestCLI/rebuild.sh documents the SDK-10 multi-TFM breakage).
+      # Restore strategy (three failures deep to get here):
+      #  - classic `nuget restore` restores SharpGLTF's FULL TFM list incl. net10.0,
+      #    which the SDK-8 pin in global.json cannot infer (NETSDK1045, run #2);
+      #  - bare `msbuild` on the sln does not restore at all (NETSDK1004, run #3);
+      #  - `msbuild /t:Restore /p:TargetFramework=<leg>` forces every project to one
+      #    literal leg, but the BUILD resolves ProjectReferences by nearest TFM
+      #    (SharpGLTF.Core -> netstandard2.0 for net472, netstandard2.1 for
+      #    net5.0-windows, net6.0 for net6.0-windows) -> NETSDK1005 (run #4).
+      # So: sln-restore once per leg for the app projects, then re-restore the three
+      # SharpGLTF projects LAST with the union of those three legs. SDK 8 is the era
+      # SharpGLTF's last-good source build comes from (TestCLI/rebuild.sh documents
+      # the SDK-10 multi-TFM breakage; these forced single/multi-leg restores never
+      # take that path).
+
+      - name: Restore
+        shell: pwsh
+        run: |
+          foreach ($leg in @("net472", "net5.0-windows", "net6.0-windows")) {
+            msbuild /t:Restore /p:TargetFramework=$leg /verbosity:minimal
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          foreach ($proj in @(
+            "SharpGLTF/src/SharpGLTF.Core/SharpGLTF.Core.csproj",
+            "SharpGLTF/src/SharpGLTF.Runtime/SharpGLTF.Runtime.csproj",
+            "SharpGLTF/src/SharpGLTF.Toolkit/SharpGLTF.Toolkit.csproj")) {
+            msbuild $proj /t:Restore "/p:TargetFrameworks=netstandard2.0;netstandard2.1;net6.0" /verbosity:minimal
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Build .Net472
-        run: |
-          msbuild /t:Restore /p:TargetFramework=net472 /verbosity:minimal
-          msbuild /p:Configuration=Release /p:TargetFramework=net472 /verbosity:minimal
+        run: msbuild /p:Configuration=Release /p:TargetFramework=net472 /verbosity:minimal
 
       - name: Build .Net5
-        run: |
-          msbuild /t:Restore /p:TargetFramework=net5.0-windows /verbosity:minimal
-          msbuild /t:AssetStudioGUI:publish /p:Configuration=Release /p:TargetFramework=net5.0-windows /p:SelfContained=false /verbosity:minimal
+        run: msbuild /t:AssetStudioGUI:publish /p:Configuration=Release /p:TargetFramework=net5.0-windows /p:SelfContained=false /verbosity:minimal
 
       - name: Build .Net6
-        run: |
-          msbuild /t:Restore /p:TargetFramework=net6.0-windows /verbosity:minimal
-          msbuild /t:AssetStudioGUI:publish /p:Configuration=Release /p:TargetFramework=net6.0-windows /p:SelfContained=false /verbosity:minimal
+        run: msbuild /t:AssetStudioGUI:publish /p:Configuration=Release /p:TargetFramework=net6.0-windows /p:SelfContained=false /verbosity:minimal
 
       - name: Upload .Net472 Artifact
         uses: actions/upload-artifact@v4
