@@ -54,7 +54,10 @@ jobs:
             "SharpGLTF/src/SharpGLTF.Core/SharpGLTF.Core.csproj",
             "SharpGLTF/src/SharpGLTF.Runtime/SharpGLTF.Runtime.csproj",
             "SharpGLTF/src/SharpGLTF.Toolkit/SharpGLTF.Toolkit.csproj")) {
-            msbuild $proj /t:Restore "/p:TargetFrameworks=netstandard2.0;netstandard2.1;net6.0" /verbosity:minimal
+            # %3B: msbuild's /p: parser splits on ';' (property separator), so the
+            # semicolons in the TFM list must be percent-escaped; pwsh quoting alone
+            # is stripped before msbuild sees it (MSB1006).
+            msbuild $proj /t:Restore "/p:TargetFrameworks=netstandard2.0%3Bnetstandard2.1%3Bnet6.0" /verbosity:minimal
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
