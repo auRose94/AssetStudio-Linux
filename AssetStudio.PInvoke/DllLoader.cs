@@ -95,8 +95,13 @@ namespace AssetStudio.PInvoke
         private static class Posix
         {
             // glibc 2.34+ merged libdl into libc; the standalone "libdl" soname no longer exists.
-            // Resolve dlopen/dlerror from libc (works on both old and new glibc).
+            // On net5.0+ dlopen/dlerror are resolved from libc directly (works on both old and
+            // new glibc). The net472/netstandard2.0 legs have no System.Runtime.InteropServices.
+            // NativeLibrary, so they keep upstream's libdl DllImport -- on glibc 2.34+ the libdl
+            // stub forwards to libc, so resolution still succeeds there. (CI's net472 leg is a
+            // Windows artifact; the DllImport path is only ever exercised on Linux/OSX Mono.)
 
+#if NET5_0_OR_GREATER
             [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
             private delegate IntPtr DlOpenDelegate([MarshalAs(UnmanagedType.LPStr)] string fileName, int flags);
 
@@ -124,6 +129,22 @@ namespace AssetStudio.PInvoke
                 throw new NotSupportedException($"Could not resolve {name} from libc.");
             }
 
+            private static IntPtr Dlopen(string path, int flags) => _dlopen(path, flags);
+            private static IntPtr Dlerror() => _dlerror();
+#else
+            // OSX and most Linux OS use LP64 so `int` is still 32-bit even on 64-bit platforms.
+            // void *dlopen(const char *filename, int flag);
+            [DllImport("libdl", EntryPoint = "dlopen")]
+            private static extern IntPtr DlOpen([MarshalAs(UnmanagedType.LPStr)] string fileName, int flags);
+
+            // char *dlerror(void);
+            [DllImport("libdl", EntryPoint = "dlerror")]
+            private static extern IntPtr DlError();
+
+            private static IntPtr Dlopen(string path, int flags) => DlOpen(path, flags);
+            private static IntPtr Dlerror() => DlError();
+#endif
+
             internal static void LoadDll(string dllDir, string dllName)
             {
                 string dllExtension;
@@ -145,11 +166,11 @@ namespace AssetStudio.PInvoke
                 var directedDllPath = Path.Combine(dllDir, dllFileName);
 
                 const int ldFlags = RTLD_NOW | RTLD_GLOBAL;
-                var hLibrary = _dlopen(directedDllPath, ldFlags);
+                var hLibrary = Dlopen(directedDllPath, ldFlags);
 
                 if (hLibrary == IntPtr.Zero)
                 {
-                    var pErrStr = _dlerror();
+                    var pErrStr = Dlerror();
                     var errorMessage = Marshal.PtrToStringAnsi(pErrStr);
                     throw new DllNotFoundException($"{dllName}: {errorMessage}");
                 }
