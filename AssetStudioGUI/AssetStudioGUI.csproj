@@ -54,6 +54,13 @@
 
 	<ItemGroup Condition=" '$(TargetFramework)' != 'net472' ">
 		<PackageReference Include="OpenTK" Version="4.6.7" />
+		<!-- NU1107 resolver: the fork's vendored SharpGLTF pulls System.Text.Json
+		     10.0.8, which needs Unsafe >= 6.1.2, while OpenTK.Mathematics 4.6.7
+		     pins >= 5.0.0 < 5.1.0: an unsatisfiable pair (upstream never sees it,
+		     it has no SharpGLTF). A direct reference is nearest-wins, so 6.1.2
+		     takes the graph; it is API-backward-compatible with what
+		     OpenTK.Mathematics was built against. CI run #10 evidence. -->
+		<PackageReference Include="System.Runtime.CompilerServices.Unsafe" Version="6.1.2" />
 		<Reference Include="OpenTK.WinForms">
 			<HintPath>Libraries\OpenTK.WinForms.dll</HintPath>
 		</Reference>
