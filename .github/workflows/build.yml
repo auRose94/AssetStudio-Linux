@@ -29,19 +29,28 @@ jobs:
           Start-Process -FilePath "fbxpdb.exe" /S -Wait
           cd ..
 
-      # No "nuget restore" step: everything is PackageReference, and the classic CLI
-      # restores SharpGLTF's FULL TFM list (incl. net10.0), which the SDK-8 pin in
-      # global.json cannot infer (NETSDK1045). msbuild's implicit restore evaluates
-      # only the single leg each /p:TargetFramework= invocation forces.
+      # Restore strategy: the classic "nuget restore" step restores SharpGLTF's FULL
+      # TFM list (incl. net10.0), which the SDK-8 pin in global.json cannot infer
+      # (NETSDK1045) -- but plain msbuild on the .sln does NOT implicitly restore
+      # either (NETSDK1004: no project.assets.json). So restore per leg with the
+      # same /p:TargetFramework= the build forces: single-leg evaluation, no
+      # net10.0 inference, SDK 8 (the era SharpGLTF's last-good source build
+      # comes from -- TestCLI/rebuild.sh documents the SDK-10 multi-TFM breakage).
 
       - name: Build .Net472
-        run: msbuild /p:Configuration=Release /p:TargetFramework=net472 /verbosity:minimal
+        run: |
+          msbuild /t:Restore /p:TargetFramework=net472 /verbosity:minimal
+          msbuild /p:Configuration=Release /p:TargetFramework=net472 /verbosity:minimal
 
       - name: Build .Net5
-        run: msbuild /t:AssetStudioGUI:publish /p:Configuration=Release /p:TargetFramework=net5.0-windows /p:SelfContained=false /verbosity:minimal
+        run: |
+          msbuild /t:Restore /p:TargetFramework=net5.0-windows /verbosity:minimal
+          msbuild /t:AssetStudioGUI:publish /p:Configuration=Release /p:TargetFramework=net5.0-windows /p:SelfContained=false /verbosity:minimal
 
       - name: Build .Net6
-        run: msbuild /t:AssetStudioGUI:publish /p:Configuration=Release /p:TargetFramework=net6.0-windows /p:SelfContained=false /verbosity:minimal
+        run: |
+          msbuild /t:Restore /p:TargetFramework=net6.0-windows /verbosity:minimal
+          msbuild /t:AssetStudioGUI:publish /p:Configuration=Release /p:TargetFramework=net6.0-windows /p:SelfContained=false /verbosity:minimal
 
       - name: Upload .Net472 Artifact
         uses: actions/upload-artifact@v4
