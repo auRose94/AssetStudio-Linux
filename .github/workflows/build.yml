@@ -29,44 +29,52 @@ jobs:
           Start-Process -FilePath "fbxpdb.exe" /S -Wait
           cd ..
 
-      # Restore strategy (four failures deep to get here):
-      #  - classic `nuget restore` restores SharpGLTF's FULL TFM list incl. net10.0,
-      #    which the SDK-8 pin in global.json cannot infer (NETSDK1045, run #2);
-      #  - bare `msbuild` on the sln does not restore at all (NETSDK1004, run #3);
-      #  - one restore per leg overwrites the SAME obj/project.assets.json each time
-      #    -- last leg wins, earlier legs' targets vanish (NETSDK1005, runs #4/#6);
-      #  - the assets file must contain EVERY target any build step resolves:
-      #    the app projects need the two build legs, and SharpGLTF -- whose TFMs
-      #    are netstandard2.0/2.1, net6.0, net8.0, net10.0 -- is resolved at build
-      #    time by nearest TFM (netstandard2.1 from net5.0-windows, net6.0 from
-      #    net6.0-windows).
-      # So: one sln restore with the union of the two build legs, then re-restore
-      # the three SharpGLTF projects LAST with their nearest-TFM union. %3B is the
-      # msbuild escape for ';' (the /p: parser splits on bare ';', MSB1006, run #5).
-      # SDK 8 is the era SharpGLTF's last-good source build comes from
-      # (TestCLI/rebuild.sh documents the SDK-10 multi-TFM breakage; these forced
-      # unions never take that path).
+      # Restore strategy (seven failures deep to get here):
+      #  - classic `nuget restore` evaluates the full ProjectReference graph incl.
+      #    SharpGLTF's net10.0 leg, which the SDK-8 pin in global.json cannot
+      #    infer (NETSDK1045, run #2); bare `msbuild` on the sln does not restore
+      #    at all (NETSDK1004, run #3);
+      #  - one restore per leg overwrites the SAME obj/project.assets.json each
+      #    time -- last leg wins, earlier legs' targets vanish (NETSDK1005,
+      #    runs #4/#6);
+      #  - a forced /p:TargetFrameworks union poisons the DEPENDENCY projects: it
+      #    wrote 'net5.0-windows'/'net6.0-windows' targets into AssetStudio &
+      #    friends, but their ProjectReference legs resolve by NEAREST TFM
+      #    ('net5.0' from net5.0-windows), so the assets file lacked the exact
+      #    target the build asks for (NETSDK1005, run #8). A global property
+      #    cannot be scoped per project -- the union approach is unsound.
       #
-      # net472 leg DROPPED (run #7, 2026-12-21): the fork's post-September exporter
-      # code uses net5+/6-only BCL APIs (Path.GetRelativePath, SHA1.HashData,
-      # Convert.ToHexString, System.Text.Json.Nodes, C#8 syntax) and the net472
-      # leg has never compiled since -- it was masked by the deprecated-artifact
-      # auto-kill era. This fork is Linux-focused; the Win7-era .NET Framework
-      # artifact is not worth polyfilling. The csproj TFM lists stay untouched
-      # (local net8.0 builds don't touch the net472 leg either).
+      # What IS sound: let every project restore its OWN natural TFM list (all
+      # app legs -- net472/netstandard2.0/net5.0/net6.0/net8.0 plus the Windows
+      # legs -- infer fine under SDK 8). The only thing in the graph that SDK 8
+      # cannot restore is SharpGLTF's net10.0 leg, so the vendored submodule is
+      # patched IN THE RUNNER WORKING TREE ONLY (the git pointer stays pristine
+      # for CI's upstream fetch; local builds force single legs and never take
+      # the net10.0 path either). Then one plain sln restore.
+      #
+      # net472 leg DROPPED from the build steps (run #7, 2026-12-21): the fork's
+      # post-September exporter code uses net5+/6-only BCL APIs (Path.
+      # GetRelativePath, SHA1.HashData, Convert.ToHexString, System.Text.Json.
+      # Nodes, C#8 syntax) and the net472 leg has never compiled since -- it was
+      # masked by the deprecated-artifact auto-kill era; the GUI net472 leg also
+      # wants a win7-x86 RID target nobody restores. This fork is Linux-focused;
+      # the Win7-era .NET Framework artifact is not worth polyfilling. csproj
+      # TFM lists stay untouched -- the restore above still covers their legs.
 
-      - name: Restore
+      - name: Patch vendored SharpGLTF TFMs (drop net10.0, un-inferrable under SDK 8)
         shell: pwsh
         run: |
-          msbuild /t:Restore "/p:TargetFrameworks=net5.0-windows%3Bnet6.0-windows" /verbosity:minimal
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($proj in @(
-            "SharpGLTF/src/SharpGLTF.Core/SharpGLTF.Core.csproj",
-            "SharpGLTF/src/SharpGLTF.Runtime/SharpGLTF.Runtime.csproj",
-            "SharpGLTF/src/SharpGLTF.Toolkit/SharpGLTF.Toolkit.csproj")) {
-            msbuild $proj /t:Restore "/p:TargetFrameworks=netstandard2.1%3Bnet6.0" /verbosity:minimal
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem SharpGLTF/src -Recurse -Filter *.csproj | ForEach-Object {
+            $c = Get-Content $_.FullName -Raw
+            if ($c -match ';net10\.0') {
+              $c = $c -replace ';net10\.0', ''
+              Set-Content -NoNewline $_.FullName $c
+              Write-Host "patched $($_.Name): net10.0 leg removed"
+            }
           }
+
+      - name: Restore
+        run: msbuild AssetStudio.sln /t:Restore /verbosity:minimal
 
       - name: Build .Net5
         run: msbuild /t:AssetStudioGUI:publish /p:Configuration=Release /p:TargetFramework=net5.0-windows /p:SelfContained=false /verbosity:minimal
