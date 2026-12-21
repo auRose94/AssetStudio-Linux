@@ -65,10 +65,9 @@ jobs:
         shell: pwsh
         run: |
           Get-ChildItem SharpGLTF/src -Recurse -Filter *.csproj | ForEach-Object {
-            $c = Get-Content $_.FullName -Raw
-            if ($c -match ';net10\.0') {
-              $c = $c -replace ';net10\.0', ''
-              Set-Content -NoNewline $_.FullName $c
+            $c = [System.IO.File]::ReadAllText($_.FullName)
+            if ($c.Contains(';net10.0')) {
+              [System.IO.File]::WriteAllText($_.FullName, $c.Replace(';net10.0', ''))
               Write-Host "patched $($_.Name): net10.0 leg removed"
             }
           }
